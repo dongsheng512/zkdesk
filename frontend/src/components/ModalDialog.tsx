@@ -1,11 +1,14 @@
 import React, { useEffect, useId, useRef } from 'react';
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 
 interface ModalDialogProps {
   open: boolean;
   title: string;
+  subtitle?: React.ReactNode;
+  tone?: 'default' | 'danger';
   onClose: () => void;
   lightDismiss?: boolean;
+  preventClose?: boolean;
   children: React.ReactNode;
   footer?: React.ReactNode;
   width?: number;
@@ -17,12 +20,16 @@ interface ModalDialogProps {
  * - Never adds redundant role="dialog" or aria-modal.
  * - Resets dialog.returnValue on close to avoid stale values.
  * - Supports safe pointer-bounds light-dismiss fallback when closedby is unsupported.
+ * - Supports preventClose while busy to block Esc/backdrop/header close mid-flight.
  */
 export function ModalDialog({
   open,
   title,
+  subtitle,
+  tone = 'default',
   onClose,
   lightDismiss = false,
+  preventClose = false,
   children,
   footer,
   width,
@@ -48,13 +55,21 @@ export function ModalDialog({
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
 
+  const canLightDismiss = lightDismiss && !preventClose;
+  const closedByValue = preventClose ? 'none' : canLightDismiss ? 'any' : 'closerequest';
+
   return (
     <dialog
       ref={ref}
       className="app-dialog"
       aria-labelledby={titleId}
       style={width ? { width: `min(${width}px, 94vw)` } : undefined}
-      {...({ closedby: lightDismiss ? 'any' : 'closerequest' } as Record<string, string>)}
+      {...({ closedby: closedByValue } as Record<string, string>)}
+      onCancel={(e) => {
+        if (preventClose) {
+          e.preventDefault();
+        }
+      }}
       onClose={() => {
         if (ref.current) {
           ref.current.returnValue = '';
@@ -62,12 +77,14 @@ export function ModalDialog({
         onClose();
       }}
       onPointerDown={(e) => {
-        if (lightDismiss && !('closedBy' in HTMLDialogElement.prototype)) {
+        if (canLightDismiss && !('closedBy' in HTMLDialogElement.prototype)) {
           pressedOutsideRef.current = isOutside(e);
+        } else {
+          pressedOutsideRef.current = false;
         }
       }}
       onPointerUp={(e) => {
-        if (lightDismiss && !('closedBy' in HTMLDialogElement.prototype)) {
+        if (canLightDismiss && !('closedBy' in HTMLDialogElement.prototype)) {
           if (pressedOutsideRef.current && isOutside(e)) {
             ref.current?.close();
           }
@@ -76,14 +93,27 @@ export function ModalDialog({
       }}
     >
       <div className="dialog-header">
-        <h2 id={titleId} className="dialog-title">
-          {title}
-        </h2>
+        <div className="dialog-header-main">
+          {tone === 'danger' && (
+            <span className="dialog-tone-icon danger" aria-hidden="true">
+              <AlertTriangle size={15} />
+            </span>
+          )}
+          <div className="dialog-heading-text">
+            <h2 id={titleId} className="dialog-title">
+              {title}
+            </h2>
+            {subtitle && <div className="dialog-subtitle">{subtitle}</div>}
+          </div>
+        </div>
         <button
           type="button"
-          className="btn btn-ghost btn-sm"
+          className="btn btn-ghost btn-sm dialog-close-btn"
           aria-label="关闭窗口"
-          onClick={() => ref.current?.close()}
+          disabled={preventClose}
+          onClick={() => {
+            if (!preventClose) ref.current?.close();
+          }}
         >
           <X size={15} />
         </button>

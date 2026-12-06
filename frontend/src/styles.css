@@ -939,6 +939,20 @@ body,
   background: var(--warn-soft);
 }
 
+.logs-virtual-table tbody tr:not(.logs-virtual-spacer) td {
+  height: 38px;
+  padding-top: 0;
+  padding-bottom: 0;
+  box-sizing: border-box;
+}
+
+.logs-virtual-spacer td {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  pointer-events: none;
+}
+
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-variant-numeric: tabular-nums;
@@ -996,10 +1010,24 @@ dialog.app-dialog {
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28);
   flex-direction: column;
   overflow: hidden;
+  opacity: 0;
+  transform: translateY(6px) scale(0.98);
+  transition:
+    opacity 0.15s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.15s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 dialog.app-dialog[open] {
   display: flex;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+@starting-style {
+  dialog.app-dialog[open] {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
 }
 
 dialog.app-dialog:modal {
@@ -1007,24 +1035,91 @@ dialog.app-dialog:modal {
 }
 
 dialog.app-dialog::backdrop {
-  background: rgba(15, 23, 42, 0.45);
+  background: rgba(15, 23, 42, 0.44);
   backdrop-filter: blur(3px);
   overflow: hidden;
   overscroll-behavior: contain;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+dialog.app-dialog[open]::backdrop {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.app-dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.app-dialog,
+  dialog.app-dialog::backdrop {
+    transition: none;
+    transform: none;
+  }
 }
 
 .dialog-header {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
+  gap: 12px;
   padding: 14px 18px;
   border-bottom: 1px solid var(--border);
+}
+
+.dialog-header-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dialog-tone-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.dialog-tone-icon.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.dialog-heading-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
 }
 
 .dialog-title {
   margin: 0;
   font-size: 14.5px;
   font-weight: 650;
+  line-height: 1.35;
+}
+
+.dialog-subtitle {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.dialog-close-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex-shrink: 0;
+  margin-top: -2px;
+  margin-right: -4px;
 }
 
 .dialog-body {
@@ -1043,6 +1138,49 @@ dialog.app-dialog::backdrop {
   padding: 12px 18px;
   border-top: 1px solid var(--border);
   background: var(--bg-subtle);
+}
+
+.inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+}
+
+.field-required {
+  color: var(--danger);
+  margin-left: 2px;
+}
+
+.photo-picker-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.photo-picker-thumb {
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.photo-picker-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .form-grid {
@@ -1726,6 +1864,36 @@ dialog.app-dialog::backdrop {
   font-weight: 600;
 }
 
+.device-selector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.device-selector-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.device-selector-actions .btn-sm {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.device-selector-empty-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-strong);
+}
+
 .modal-device-list {
   display: flex;
   flex-direction: column;
@@ -1748,10 +1916,20 @@ dialog.app-dialog::backdrop {
   border: 1px solid var(--border);
   font-size: 12.5px;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.modal-device-row:not(.disabled):hover {
+  border-color: var(--border-strong);
+}
+
+.modal-device-row:has(input[type="checkbox"]:checked) {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.34);
 }
 
 .modal-device-row.disabled {
-  opacity: 0.58;
+  opacity: 0.56;
   cursor: not-allowed;
 }
 
@@ -1759,6 +1937,17 @@ dialog.app-dialog::backdrop {
   margin: 0;
   width: 14px;
   height: 14px;
+  flex-shrink: 0;
+}
+
+.device-row-name {
+  font-weight: 550;
+  color: var(--text-primary);
+}
+
+.device-row-ip {
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 /* ==================== Centered Progress Loading HUD (<dialog>) ==================== */
@@ -1784,6 +1973,11 @@ dialog.progress-hud-dialog[open] {
 dialog.progress-hud-dialog::backdrop {
   background: rgba(15, 23, 42, 0.26);
   backdrop-filter: blur(4px);
+}
+
+body:has(dialog.app-dialog[open]) dialog.progress-hud-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.1);
+  backdrop-filter: blur(1px);
 }
 
 .progress-hud-spinner {
@@ -2956,8 +3150,10 @@ dialog.face-lightbox-dialog::backdrop {
 /* ==================== Non-Blocking Floating Progress Bar ==================== */
 .progress-floating-bar {
   position: fixed;
+  inset: auto;
   left: 236px;
   bottom: 18px;
+  margin: 0;
   z-index: 35;
   width: min(336px, calc(100vw - 272px));
   padding: 11px 13px;
@@ -2971,6 +3167,33 @@ dialog.face-lightbox-dialog::backdrop {
   gap: 7px;
   animation: float-in-up 0.16s ease;
   transition: bottom 0.18s ease;
+}
+
+[popover].progress-floating-bar {
+  display: none;
+  animation: none;
+  opacity: 0;
+  transform: translateY(8px);
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease,
+    bottom 0.18s ease,
+    overlay 0.16s ease,
+    display 0.16s ease;
+  transition-behavior: allow-discrete;
+}
+
+[popover].progress-floating-bar:is(:popover-open, .\:popover-open) {
+  display: flex;
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@starting-style {
+  [popover].progress-floating-bar:is(:popover-open, .\:popover-open) {
+    opacity: 0;
+    transform: translateY(8px);
+  }
 }
 
 body:has(.bulk-action-bar) .progress-floating-bar {
@@ -3018,8 +3241,11 @@ body:has(.bulk-action-bar) .progress-floating-bar {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .progress-floating-bar {
+  .progress-floating-bar,
+  [popover].progress-floating-bar {
     animation: none;
+    transition: none;
+    transform: none;
   }
 }
 

@@ -29,7 +29,9 @@ import {
   FacePhotoItem,
 } from '../../bindings/zk_mac/internal/models';
 import * as ZK from '../../bindings/zk_mac/internal/service/zkservice';
+import { DeviceSelectorList } from '../components/DeviceSelectorList';
 import { ModalDialog } from '../components/ModalDialog';
+import { loadLastDevices, saveLastDevices } from '../utils/deviceSelection';
 
 interface FacesViewProps {
   devices: DeviceConfig[];
@@ -71,6 +73,8 @@ export function FacesView({
     () => enabledDevices.filter((d) => statuses[d.id]?.connected).map((d) => d.id),
     [enabledDevices, statuses]
   );
+  const connectedSet = useMemo(() => new Set(connectedDeviceIds), [connectedDeviceIds]);
+  const [memoryVersion, setMemoryVersion] = useState(0);
 
   const ensureConnectedOrNotify = (ids: string[]): boolean => {
     const missing = ids
@@ -163,9 +167,8 @@ export function FacesView({
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadPin, setUploadPin] = useState('');
   const [uploadPath, setUploadPath] = useState('');
-  const [uploadTargets, setUploadTargets] = useState<string[]>(() =>
-    enabledDevices.map((d) => d.id)
-  );
+  const [uploadPreviewUrl, setUploadPreviewUrl] = useState('');
+  const [uploadTargets, setUploadTargets] = useState<string[]>([]);
 
   // Batch/single delete face confirm
   const [deleteTargets, setDeleteTargets] = useState<FacePhotoItem[]>([]);
@@ -180,22 +183,31 @@ export function FacesView({
   const [batchDir, setBatchDir] = useState('');
   const [batchCandidates, setBatchCandidates] = useState<BatchFaceCandidate[]>([]);
   const [batchSelectedFiles, setBatchSelectedFiles] = useState<string[]>([]);
-  const [batchTargets, setBatchTargets] = useState<string[]>(() =>
-    enabledDevices.map((d) => d.id)
-  );
+  const [batchTargets, setBatchTargets] = useState<string[]>([]);
   const [batchResult, setBatchResult] = useState<BatchFaceUploadResponse | null>(null);
+
+  const reusableFaceUploadIds = useMemo(
+    () => loadLastDevices('face_upload').filter((id) => connectedSet.has(id)),
+    [connectedSet, memoryVersion, uploadOpen]
+  );
+  const reusableFaceSyncIds = useMemo(
+    () => loadLastDevices('face_sync').filter((id) => connectedSet.has(id)),
+    [connectedSet, memoryVersion, syncTargets.length > 0]
+  );
+  const reusableFaceDeleteIds = useMemo(
+    () => loadLastDevices('face_delete').filter((id) => connectedSet.has(id)),
+    [connectedSet, memoryVersion, deleteTargets.length > 0]
+  );
+  const reusableFaceBatchIds = useMemo(
+    () => loadLastDevices('face_batch').filter((id) => connectedSet.has(id)),
+    [connectedSet, memoryVersion, batchOpen]
+  );
 
   useEffect(() => {
     const validIds = new Set(enabledDevices.map((d) => d.id));
     setDownloadDev((prev) => (prev && validIds.has(prev) ? prev : enabledDevices[0]?.id || ''));
-    setUploadTargets((prev) => {
-      const kept = prev.filter((id) => validIds.has(id));
-      return kept.length > 0 ? kept : enabledDevices.map((d) => d.id);
-    });
-    setBatchTargets((prev) => {
-      const kept = prev.filter((id) => validIds.has(id));
-      return kept.length > 0 ? kept : enabledDevices.map((d) => d.id);
-    });
+    setUploadTargets((prev) => prev.filter((id) => validIds.has(id)));
+    setBatchTargets((prev) => prev.filter((id) => validIds.has(id)));
   }, [enabledDevices]);
 
   const hideUploadMenu = () => {
@@ -215,7 +227,7 @@ export function FacesView({
       setBatchDir(dir);
       setBatchCandidates(list);
       setBatchSelectedFiles(list.map((x) => x.filePath));
-      setBatchTargets(connectedDeviceIds.length > 0 ? connectedDeviceIds : enabledDevices.map((d) => d.id));
+      setBatchTargets([...connectedDeviceIds]);
       setBatchResult(null);
       setBatchOpen(true);
       if (list.length === 0) {
@@ -228,22 +240,25 @@ export function FacesView({
 
   const handleRunBatchUpload = async () => {
     const picked = batchCandidates.filter((c) => batchSelectedFiles.includes(c.filePath));
-    if (picked.length === 0 || batchTargets.length === 0) {
-      onNotify('error', '请至少选择一张照片和一台目标设备');
+    const activeBatchTargets = batchTargets.filter((id) => connectedSet.has(id));
+    if (picked.length === 0 || activeBatchTargets.length === 0) {
+      onNotify('error', '请至少选择一张照片和一台已连接的目标设备');
       return;
     }
-    if (!ensureConnectedOrNotify(batchTargets)) return;
+    if (!ensureConnectedOrNotify(activeBatchTargets)) return;
+    saveLastDevices('face_batch', activeBatchTargets);
+    setMemoryVersion((v) => v + 1);
     setBusy(true);
     setBatchResult(null);
     try {
-      const res = await ZK.BatchUploadFaceFolder(picked, batchTargets);
+      const res = await ZK.BatchUploadFaceFolder(picked, activeBatchTargets);
       setBatchResult(res);
       onAuditChanged();
       onNotify(
         res.successAll === res.totalFiles ? 'success' : 'info',
         `文件夹批量上传完成：${res.successAll} / ${res.totalFiles} 张全部成功`
       );
-      await ZK.RefreshUsers(batchTargets, false);
+      await ZK.RefreshUsers(activeBatchTargets, false);
       await onReloadGallery();
     } catch (err: any) {
       onNotify('error', `批量上传失败：${err?.message || err}`);
@@ -403,12 +418,12 @@ export function FacesView({
   };
 
   const handleConfirmSyncFace = async () => {
-    if (syncTargets.length === 0 || syncDevIds.length === 0) {
-      onNotify('error', '请至少选择一台目标考勤机');
+    const targets = syncDevIds.filter((id) => connectedSet.has(id));
+    if (syncTargets.length === 0 || targets.length === 0) {
+      onNotify('error', '请至少选择一台已连接的目标考勤机');
       return;
     }
     const items = [...syncTargets];
-    const targets = [...syncDevIds];
     const neededSet = new Set<string>(targets);
     for (const item of items) {
       if (!item.localPath && item.devices?.length) {
@@ -417,6 +432,8 @@ export function FacesView({
     }
     if (!ensureConnectedOrNotify(Array.from(neededSet))) return;
 
+    saveLastDevices('face_sync', targets);
+    setMemoryVersion((v) => v + 1);
     setSyncTargets([]);
     setBusy(true);
     try {
@@ -470,14 +487,22 @@ export function FacesView({
     hideUploadMenu();
     setUploadPin(pin);
     setUploadPath('');
-    setUploadTargets(connectedDeviceIds.length > 0 ? connectedDeviceIds : enabledDevices.map((d) => d.id));
+    setUploadPreviewUrl('');
+    setUploadTargets([...connectedDeviceIds]);
     setUploadOpen(true);
   };
 
   const handlePickFile = async () => {
     try {
       const p = await ZK.PickLocalImage();
-      if (p) setUploadPath(p);
+      if (!p) return;
+      setUploadPath(p);
+      try {
+        const preview = await ZK.PreviewLocalImage(p);
+        setUploadPreviewUrl(preview);
+      } catch {
+        setUploadPreviewUrl('');
+      }
     } catch (err: any) {
       onNotify('error', String(err?.message || err));
     }
@@ -485,14 +510,17 @@ export function FacesView({
 
   const handleSubmitUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!uploadPin.trim() || !uploadPath) {
-      onNotify('error', '请填写工号并选择本地照片');
+    const activeTargets = uploadTargets.filter((id) => connectedSet.has(id));
+    if (!uploadPin.trim() || !uploadPath || activeTargets.length === 0) {
+      onNotify('error', '请填写工号、选择本地照片并勾选已连接考勤机');
       return;
     }
-    if (!ensureConnectedOrNotify(uploadTargets)) return;
+    if (!ensureConnectedOrNotify(activeTargets)) return;
+    saveLastDevices('face_upload', activeTargets);
+    setMemoryVersion((v) => v + 1);
     setBusy(true);
     try {
-      const res = (await ZK.UploadFacePhoto(uploadPin.trim(), uploadPath, uploadTargets)) || [];
+      const res = (await ZK.UploadFacePhoto(uploadPin.trim(), uploadPath, activeTargets)) || [];
       const okCnt = res.filter((r) => r.ok).length;
       const errs = res.filter((r) => !r.ok);
       if (errs.length > 0) {
@@ -501,7 +529,7 @@ export function FacesView({
         onNotify('success', `工号 ${uploadPin.trim()} 人脸已上传并注册到 ${okCnt} 台考勤机`);
         setUploadOpen(false);
       }
-      await ZK.RefreshUsers(uploadTargets, false);
+      await ZK.RefreshUsers(activeTargets, false);
       setPhotoUrls((prev) => {
         const next = { ...prev };
         delete next[uploadPin.trim()];
@@ -517,10 +545,12 @@ export function FacesView({
   };
 
   const handleDeleteFace = async () => {
-    if (deleteTargets.length === 0 || deleteDevIds.length === 0) return;
-    if (!ensureConnectedOrNotify(deleteDevIds)) return;
+    const devs = deleteDevIds.filter((id) => connectedSet.has(id));
+    if (deleteTargets.length === 0 || devs.length === 0) return;
+    if (!ensureConnectedOrNotify(devs)) return;
+    saveLastDevices('face_delete', devs);
+    setMemoryVersion((v) => v + 1);
     const items = [...deleteTargets];
-    const devs = [...deleteDevIds];
     setDeleteTargets([]);
     setBusy(true);
     try {
@@ -1086,26 +1116,37 @@ export function FacesView({
 
       <ModalDialog
         open={uploadOpen}
-        title="上传本地照片注册/同步人脸"
+        title="上传本地照片注册人脸"
+        subtitle="自动缩放为考勤机标准可见光尺寸（≤640px 基线 JPEG），兼容 ZAM180 / ZAM230"
         onClose={() => setUploadOpen(false)}
-        width={500}
+        preventClose={busy}
+        width={520}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setUploadOpen(false)}>
+            <button type="button" className="btn" disabled={busy} onClick={() => setUploadOpen(false)}>
               取消
             </button>
-            <button type="submit" form="face-upload-form" className="btn btn-primary" disabled={busy}>
+            <button
+              type="submit"
+              form="face-upload-form"
+              className="btn btn-primary"
+              disabled={
+                busy ||
+                !uploadPin.trim() ||
+                !uploadPath ||
+                uploadTargets.filter((id) => connectedSet.has(id)).length === 0
+              }
+            >
               <Upload size={14} /> 压缩合规并上传
             </button>
           </>
         }
       >
         <form id="face-upload-form" onSubmit={handleSubmitUpload} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div className="notice-bar info">
-            系统会自动将选中的 JPG/PNG 照片规范缩放为考勤机标准可见光尺寸（≤640px，基线 JPEG），并兼容 ZAM180 与 ZAM230。
-          </div>
           <div className="field">
-            <label htmlFor="f-pin">目标员工工号</label>
+            <label htmlFor="f-pin">
+              目标员工工号 <span className="field-required">*</span>
+            </label>
             <input
               id="f-pin"
               className="input mono"
@@ -1117,35 +1158,55 @@ export function FacesView({
             />
           </div>
           <div className="field">
-            <label>照片文件</label>
-            <div className="toolbar-row">
-              <button type="button" className="btn" onClick={handlePickFile}>
-                选择 JPG / PNG 图片...
-              </button>
-              <span style={{ fontSize: 12, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
-                {uploadPath || '尚未选择文件'}
-              </span>
+            <label>
+              照片文件 <span className="field-required">*</span>
+            </label>
+            <div className="photo-picker-card">
+              <div className="photo-picker-thumb">
+                {uploadPreviewUrl ? (
+                  <img src={uploadPreviewUrl} alt="人脸预览" />
+                ) : (
+                  <Camera size={18} style={{ color: 'var(--text-muted)' }} />
+                )}
+              </div>
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 }}>
+                <div style={{ fontSize: 12, fontWeight: 550, wordBreak: 'break-all' }}>
+                  {uploadPath ? uploadPath.split(/[\\/]/).pop() : '尚未选择照片'}
+                </div>
+                {uploadPath && (
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
+                    {uploadPath}
+                  </div>
+                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <button type="button" className="btn btn-sm" onClick={handlePickFile}>
+                    选择 JPG / PNG 图片…
+                  </button>
+                  {uploadPath && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => {
+                        setUploadPath('');
+                        setUploadPreviewUrl('');
+                      }}
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
-          <div className="field">
-            <label>上传并注册到以下考勤机</label>
-            <div className="check-group">
-              {enabledDevices.map((d) => (
-                <label key={d.id} className="check-item">
-                  <input
-                    type="checkbox"
-                    checked={uploadTargets.includes(d.id)}
-                    onChange={() =>
-                      setUploadTargets((prev) =>
-                        prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
-                      )
-                    }
-                  />
-                  {d.name}
-                </label>
-              ))}
-            </div>
-          </div>
+          <DeviceSelectorList
+            label="上传并注册到以下考勤机"
+            devices={enabledDevices}
+            statuses={statuses}
+            selectedIds={uploadTargets}
+            onChange={setUploadTargets}
+            reusableIds={reusableFaceUploadIds}
+            disabled={busy}
+          />
         </form>
       </ModalDialog>
 
@@ -1156,106 +1217,81 @@ export function FacesView({
             ? '同步人脸到指定考勤机'
             : `批量同步 ${syncTargets.length} 张人脸到考勤机`
         }
+        subtitle={
+          syncTargets.length === 1
+            ? `员工 ${syncTargets[0].name || syncTargets[0].pin}（工号 ${syncTargets[0].pin}）`
+            : `已选 ${syncTargets.length} 名员工，按需勾选目标考勤机`
+        }
         onClose={() => setSyncTargets([])}
-        width={460}
+        preventClose={busy}
+        width={500}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setSyncTargets([])}>
+            <button type="button" className="btn" disabled={busy} onClick={() => setSyncTargets([])}>
               取消
             </button>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || syncDevIds.length === 0}
+              disabled={busy || syncDevIds.filter((id) => connectedSet.has(id)).length === 0}
               onClick={handleConfirmSyncFace}
             >
-              <ArrowLeftRight size={13} /> 同步到所选 ({syncDevIds.length} 台)
+              <ArrowLeftRight size={13} /> 同步到所选 (
+              {syncDevIds.filter((id) => connectedSet.has(id)).length} 台)
             </button>
           </>
         }
       >
-        <p style={{ margin: 0 }}>
-          {syncTargets.length === 1 ? (
-            <>
-              选择要接收员工 <strong>{syncTargets[0].name || syncTargets[0].pin}</strong>（工号 {syncTargets[0].pin}）人脸照片的目标考勤机：
-            </>
-          ) : (
-            <>
-              已选 <strong>{syncTargets.length}</strong> 名员工（工号：
-              <span className="mono">
-                {syncTargets.slice(0, 6).map((x) => x.pin).join(', ')}
-                {syncTargets.length > 6 ? '…' : ''}
-              </span>
-              ），请选择目标考勤机：
-            </>
-          )}
-        </p>
-        <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            {syncTargets.length === 1
-              ? `已有设备：${(syncTargets[0].devices || []).length > 0 ? (syncTargets[0].devices || []).join('、') : '仅本地缓存'}`
-              : '默认不自动全选，请按需勾选已连接设备'}
-          </span>
-          <div className="toolbar-row" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setSyncDevIds([...connectedDeviceIds])}
-            >
-              选已连接
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setSyncDevIds([])}
-            >
-              清空
-            </button>
+        {syncTargets.length > 1 && (
+          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+            涉及工号：
+            <span className="mono">
+              {syncTargets.slice(0, 8).map((x) => x.pin).join(', ')}
+              {syncTargets.length > 8 ? '…' : ''}
+            </span>
           </div>
-        </div>
-        <div className="check-group">
-          {enabledDevices.map((d) => {
-            const isConn = !!statuses[d.id]?.connected;
-            const hasFace = syncTargets.length === 1 && (syncTargets[0].devices || []).includes(d.id);
-            return (
-              <label
-                key={d.id}
-                className="check-item"
-                style={!isConn ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
-              >
-                <input
-                  type="checkbox"
-                  disabled={!isConn}
-                  checked={isConn && syncDevIds.includes(d.id)}
-                  onChange={() =>
-                    setSyncDevIds((prev) =>
-                      prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
-                    )
-                  }
-                />
-                {d.name}
-                {hasFace ? ' (已有)' : ''}
-                {!isConn ? ' [未连接]' : ''}
-              </label>
-            );
-          })}
-        </div>
+        )}
+        <DeviceSelectorList
+          label="选择目标考勤机"
+          devices={enabledDevices}
+          statuses={statuses}
+          selectedIds={syncDevIds}
+          onChange={setSyncDevIds}
+          reusableIds={reusableFaceSyncIds}
+          selectAllLabel="选已连接"
+          disabled={busy}
+          renderBadge={(d, conn) => {
+            if (!conn) return <span className="badge badge-neutral">未连接</span>;
+            if (syncTargets.length === 1) {
+              const hasFace = (syncTargets[0].devices || []).includes(d.id);
+              return hasFace ? (
+                <span className="badge badge-ok">已有</span>
+              ) : (
+                <span className="badge badge-accent">待同步</span>
+              );
+            }
+            return <span className="badge badge-ok">已连接</span>;
+          }}
+        />
       </ModalDialog>
 
       <ModalDialog
         open={deleteTargets.length > 0}
+        tone="danger"
+        preventClose={busy}
         title={deleteTargets.length === 1 ? '确认删除设备人脸' : `确认批量删除 ${deleteTargets.length} 人设备人脸`}
+        subtitle="仅清除所选设备的人脸模板，保留员工账号与指纹数据"
         onClose={() => setDeleteTargets([])}
-        width={440}
+        width={480}
         footer={
           <>
-            <button type="button" className="btn" autoFocus onClick={() => setDeleteTargets([])}>
+            <button type="button" className="btn" autoFocus disabled={busy} onClick={() => setDeleteTargets([])}>
               取消
             </button>
             <button
               type="button"
               className="btn btn-danger"
-              disabled={busy || deleteDevIds.length === 0}
+              disabled={busy || deleteDevIds.filter((id) => connectedSet.has(id)).length === 0}
               onClick={handleDeleteFace}
             >
               确认删除人脸
@@ -1263,84 +1299,63 @@ export function FacesView({
           </>
         }
       >
-        <p style={{ margin: 0 }}>
+        <p style={{ margin: 0, fontSize: 12.5 }}>
           {deleteTargets.length === 1 ? (
             <>
-              将从所选设备删除员工 <strong>{deleteTargets[0].name || deleteTargets[0].pin}</strong>（工号 {deleteTargets[0].pin}）的人脸数据（保留基础信息与指纹）。
+              将从所选设备删除员工 <strong>{deleteTargets[0].name || deleteTargets[0].pin}</strong>（工号{' '}
+              <span className="mono">{deleteTargets[0].pin}</span>）的人脸数据。
             </>
           ) : (
             <>
-              即将从所选设备删除 <strong>{deleteTargets.length}</strong> 名员工的人脸数据（保留基础信息与指纹）。
+              即将从所选设备删除 <strong>{deleteTargets.length}</strong> 名员工的人脸数据。
             </>
           )}
         </p>
-        <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
-          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            仅支持从当前已连接的考勤机删除人脸
-          </span>
-          <div className="toolbar-row" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              disabled={connectedDeviceIds.length === 0}
-              onClick={() => setDeleteDevIds([...connectedDeviceIds])}
-            >
-              选已连接
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              disabled={deleteDevIds.length === 0}
-              onClick={() => setDeleteDevIds([])}
-            >
-              清空
-            </button>
-          </div>
-        </div>
-        <div className="check-group">
-          {enabledDevices.map((d) => {
-            const isConn = !!statuses[d.id]?.connected;
-            const hasFace = deleteTargets.length === 1 && (deleteTargets[0].devices || []).includes(d.id);
-            return (
-              <label
-                key={d.id}
-                className="check-item"
-                style={!isConn ? { opacity: 0.55, cursor: 'not-allowed' } : undefined}
-              >
-                <input
-                  type="checkbox"
-                  disabled={!isConn}
-                  checked={isConn && deleteDevIds.includes(d.id)}
-                  onChange={() =>
-                    setDeleteDevIds((prev) =>
-                      prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
-                    )
-                  }
-                />
-                {d.name}
-                {hasFace ? ' (有照)' : ''}
-                {!isConn ? ' [未连接]' : ''}
-              </label>
-            );
-          })}
-        </div>
+        <DeviceSelectorList
+          label="选择要清理人脸的考勤机"
+          devices={enabledDevices}
+          statuses={statuses}
+          selectedIds={deleteDevIds}
+          onChange={setDeleteDevIds}
+          reusableIds={reusableFaceDeleteIds}
+          selectAllLabel="选已连接"
+          disabled={busy}
+          renderBadge={(d, conn) => {
+            if (!conn) return <span className="badge badge-neutral">未连接</span>;
+            if (deleteTargets.length === 1 && (deleteTargets[0].devices || []).includes(d.id)) {
+              return <span className="badge badge-danger">有照</span>;
+            }
+            return <span className="badge badge-ok">已连接</span>;
+          }}
+        />
       </ModalDialog>
 
       {/* P1-7 Folder Batch Face Upload Modal */}
       <ModalDialog
         open={batchOpen}
         title="文件夹批量上传人脸（按工号自动匹配）"
+        subtitle={
+          <>
+            识别到 <strong>{batchCandidates.length}</strong> 张合规命名照片（支持{' '}
+            <code className="inline-code">103.jpg</code>、<code className="inline-code">103_姓名.jpg</code>）
+          </>
+        }
         onClose={() => setBatchOpen(false)}
+        preventClose={busy}
         width={680}
         footer={
           <>
-            <button type="button" className="btn" autoFocus onClick={() => setBatchOpen(false)}>
+            <button type="button" className="btn" autoFocus disabled={busy} onClick={() => setBatchOpen(false)}>
               关闭
             </button>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || batchSelectedFiles.length === 0 || batchTargets.length === 0}
+              disabled={
+                busy ||
+                batchSelectedFiles.length === 0 ||
+                batchTargets.filter((id) => connectedSet.has(id)).length === 0
+              }
               onClick={handleRunBatchUpload}
             >
               <FolderUp size={14} /> 批量上传 ({batchSelectedFiles.length} 张)
@@ -1349,28 +1364,18 @@ export function FacesView({
         }
       >
         <div className="notice-bar info">
-          源文件夹：<span className="mono">{batchDir}</span> · 识别到 <strong>{batchCandidates.length}</strong> 张合规命名的照片（支持 `103.jpg`、`103_姓名.jpg`）。
+          源文件夹：<span className="mono" style={{ wordBreak: 'break-all' }}>{batchDir}</span>
         </div>
 
-        <div className="field">
-          <label>上传并注册到以下考勤机</label>
-          <div className="check-group">
-            {enabledDevices.map((d) => (
-              <label key={d.id} className="check-item">
-                <input
-                  type="checkbox"
-                  checked={batchTargets.includes(d.id)}
-                  onChange={() =>
-                    setBatchTargets((prev) =>
-                      prev.includes(d.id) ? prev.filter((x) => x !== d.id) : [...prev, d.id]
-                    )
-                  }
-                />
-                {d.name}
-              </label>
-            ))}
-          </div>
-        </div>
+        <DeviceSelectorList
+          label="上传并注册到以下考勤机"
+          devices={enabledDevices}
+          statuses={statuses}
+          selectedIds={batchTargets}
+          onChange={setBatchTargets}
+          reusableIds={reusableFaceBatchIds}
+          disabled={busy}
+        />
 
         {batchCandidates.length > 0 && (
           <div

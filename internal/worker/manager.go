@@ -45,14 +45,15 @@ type Manager struct {
 	winePrefix string
 	wineBin    string
 
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	stdout   io.ReadCloser
-	logFile  *os.File
-	scanner  *bufio.Scanner
-	reqSeq   atomic.Uint64
-	onReset  func()
-	startCmd func() (*exec.Cmd, error) // optional test hook; nil uses Wine + zk_worker.exe
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdout     io.ReadCloser
+	logFile    *os.File
+	scanner    *bufio.Scanner
+	reqSeq     atomic.Uint64
+	activeProc atomic.Pointer[os.Process]
+	onReset    func()
+	startCmd   func() (*exec.Cmd, error) // optional test hook; nil uses Wine + zk_worker.exe
 }
 
 func NewManager(dataDir string) *Manager {
@@ -174,6 +175,7 @@ func (m *Manager) ensureRunningLocked() error {
 	}
 	// Close parent's write end so EOF is observed when child exits.
 	_ = pw.Close()
+	m.activeProc.Store(cmd.Process)
 
 	scanner := bufio.NewScanner(pr)
 	// Allow large JSON payloads (e.g. batch user bundles with base64 face photos)
@@ -210,6 +212,7 @@ func (m *Manager) ensureRunningLocked() error {
 	select {
 	case err := <-readyCh:
 		if err != nil {
+			m.activeProc.Store(nil)
 			_ = stdin.Close()
 			_ = cmd.Process.Kill()
 			_ = pr.Close()
@@ -217,6 +220,7 @@ func (m *Manager) ensureRunningLocked() error {
 			return err
 		}
 	case <-time.After(30 * time.Second):
+		m.activeProc.Store(nil)
 		_ = stdin.Close()
 		_ = cmd.Process.Kill()
 		_ = pr.Close()
@@ -234,6 +238,7 @@ func (m *Manager) ensureRunningLocked() error {
 
 func (m *Manager) resetLocked() bool {
 	wasRunning := m.cmd != nil || m.stdin != nil || m.stdout != nil || m.scanner != nil
+	m.activeProc.Store(nil)
 	if m.stdin != nil {
 		_ = m.stdin.Close()
 		m.stdin = nil
@@ -398,13 +403,48 @@ func (m *Manager) CallWithIdleTimeout(ctx context.Context, idleTimeout time.Dura
 	}
 }
 
-// Shutdown cleanly terminates the persistent worker process on app exit.
+// Shutdown cleanly terminates the persistent worker process on app exit without stalling.
 func (m *Manager) Shutdown() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.stdin != nil && m.cmd != nil {
-		_, _ = m.stdin.Write([]byte(`{"id":"bye","action":"shutdown"}` + "\n"))
-		time.Sleep(150 * time.Millisecond)
+	if !m.mu.TryLock() {
+		// Abort any in-flight blocking RPC immediately so Shutdown never waits behind a device timeout.
+		if p := m.activeProc.Load(); p != nil {
+			_ = p.Kill()
+		}
+		m.mu.Lock()
 	}
+	defer m.mu.Unlock()
+
+	if m.cmd != nil && m.cmd.Process != nil {
+		if m.stdin != nil {
+			_, _ = m.stdin.Write([]byte(`{"id":"bye","action":"shutdown"}` + "\n"))
+			_ = m.stdin.Close()
+			m.stdin = nil
+		}
+		waitCh := make(chan struct{})
+		cmd := m.cmd
+		go func() {
+			_ = cmd.Wait()
+			close(waitCh)
+		}()
+		select {
+		case <-waitCh:
+		case <-time.After(120 * time.Millisecond):
+			_ = cmd.Process.Kill()
+			<-waitCh
+		}
+		m.activeProc.Store(nil)
+		if m.stdout != nil {
+			_ = m.stdout.Close()
+			m.stdout = nil
+		}
+		if m.logFile != nil {
+			_ = m.logFile.Close()
+			m.logFile = nil
+		}
+		m.cmd = nil
+		m.scanner = nil
+		return
+	}
+
 	m.resetLocked()
 }

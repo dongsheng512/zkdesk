@@ -20,27 +20,70 @@ import (
 	"zk_mac/internal/models"
 )
 
+func parseClockSeconds(ts string) (int, bool) {
+	if len(ts) < 19 || ts[10] != ' ' || ts[13] != ':' || ts[16] != ':' {
+		return 0, false
+	}
+	d2 := func(i int) (int, bool) {
+		a, b := ts[i], ts[i+1]
+		if a < '0' || a > '9' || b < '0' || b > '9' {
+			return 0, false
+		}
+		return int(a-'0')*10 + int(b-'0'), true
+	}
+	hh, ok1 := d2(11)
+	mm, ok2 := d2(14)
+	ss, ok3 := d2(17)
+	if !ok1 || !ok2 || !ok3 || hh >= 24 || mm >= 60 || ss >= 60 {
+		return 0, false
+	}
+	return hh*3600 + mm*60 + ss, true
+}
+
+func extractClock(ts string) string {
+	if len(ts) >= 19 {
+		return ts[11:19]
+	}
+	return ts
+}
+
 // BuildDailySummary groups attendance records by (date, pin) and computes first/last punches,
 // duration span, and single-punch abnormal warnings.
 func BuildDailySummary(records []models.AttendanceRecord) []models.DailySummaryRow {
+	type summaryKey struct {
+		date string
+		pin  string
+	}
+	type punchEntry struct {
+		timestamp  string
+		deviceName string
+	}
 	type bucket struct {
 		date  string
 		pin   string
 		name  string
 		dept  string
-		items []models.AttendanceRecord
+		items []punchEntry
 	}
-	byKey := map[string]*bucket{}
+	byKey := make(map[summaryKey]*bucket, len(records)/2+1)
+	bucketList := make([]*bucket, 0, len(records)/2+1)
 	for _, r := range records {
 		if len(r.Timestamp) < 10 {
 			continue
 		}
 		day := r.Timestamp[:10]
-		key := day + "|" + r.PIN
+		key := summaryKey{date: day, pin: r.PIN}
 		b, ok := byKey[key]
 		if !ok {
-			b = &bucket{date: day, pin: r.PIN, name: r.Name, dept: r.Department}
+			b = &bucket{
+				date:  day,
+				pin:   r.PIN,
+				name:  r.Name,
+				dept:  r.Department,
+				items: make([]punchEntry, 0, 2),
+			}
 			byKey[key] = b
+			bucketList = append(bucketList, b)
 		}
 		if b.name == "" && r.Name != "" {
 			b.name = r.Name
@@ -48,69 +91,88 @@ func BuildDailySummary(records []models.AttendanceRecord) []models.DailySummaryR
 		if b.dept == "" && r.Department != "" {
 			b.dept = r.Department
 		}
-		b.items = append(b.items, r)
+		b.items = append(b.items, punchEntry{timestamp: r.Timestamp, deviceName: r.DeviceName})
 	}
 
-	out := make([]models.DailySummaryRow, 0, len(byKey))
-	for _, b := range byKey {
-		sort.Slice(b.items, func(i, j int) bool {
-			return b.items[i].Timestamp < b.items[j].Timestamp
-		})
-		first := b.items[0]
-		last := b.items[len(b.items)-1]
+	out := make([]models.DailySummaryRow, len(bucketList))
+	pinNums := make([]int, len(bucketList))
+	pinIsNum := make([]bool, len(bucketList))
 
-		extractClock := func(ts string) string {
-			if len(ts) >= 19 {
-				return ts[11:19]
+	for idx, b := range bucketList {
+		n := len(b.items)
+		if n == 2 {
+			if b.items[0].timestamp > b.items[1].timestamp {
+				b.items[0], b.items[1] = b.items[1], b.items[0]
 			}
-			return ts
+		} else if n > 2 {
+			sort.Slice(b.items, func(i, j int) bool {
+				return b.items[i].timestamp < b.items[j].timestamp
+			})
 		}
-		allTimes := make([]string, 0, len(b.items))
-		for _, it := range b.items {
-			allTimes = append(allTimes, extractClock(it.Timestamp))
+		first := b.items[0]
+		last := b.items[n-1]
+
+		allTimes := make([]string, n)
+		for i, it := range b.items {
+			allTimes[i] = extractClock(it.timestamp)
 		}
 
 		duration := "-"
 		abnormal := false
 		abnormalNote := ""
-		if len(b.items) == 1 {
+		if n == 1 {
 			abnormal = true
 			abnormalNote = "仅 1 次打卡（可能漏签）"
 		} else {
-			t1, e1 := time.ParseInLocation("2006-01-02 15:04:05", first.Timestamp, time.Local)
-			t2, e2 := time.ParseInLocation("2006-01-02 15:04:05", last.Timestamp, time.Local)
-			if e1 == nil && e2 == nil && !t2.Before(t1) {
-				mins := int(t2.Sub(t1).Minutes())
-				if mins < 5 {
-					abnormal = true
-					abnormalNote = "重复打卡（间隔<5分钟）"
+			if s1, ok1 := parseClockSeconds(first.timestamp); ok1 {
+				if s2, ok2 := parseClockSeconds(last.timestamp); ok2 && s2 >= s1 {
+					mins := (s2 - s1) / 60
+					if mins < 5 {
+						abnormal = true
+						abnormalNote = "重复打卡（间隔<5分钟）"
+					}
+					duration = formatHoursMins(mins)
 				}
-				duration = fmt.Sprintf("%dh %02dm", mins/60, mins%60)
+			} else {
+				t1, e1 := time.ParseInLocation("2006-01-02 15:04:05", first.timestamp, time.Local)
+				t2, e2 := time.ParseInLocation("2006-01-02 15:04:05", last.timestamp, time.Local)
+				if e1 == nil && e2 == nil && !t2.Before(t1) {
+					mins := int(t2.Sub(t1).Minutes())
+					if mins < 5 {
+						abnormal = true
+						abnormalNote = "重复打卡（间隔<5分钟）"
+					}
+					duration = formatHoursMins(mins)
+				}
 			}
 		}
 
 		lastClock := ""
 		lastDev := ""
-		if len(b.items) > 1 {
-			lastClock = extractClock(last.Timestamp)
-			lastDev = last.DeviceName
+		if n > 1 {
+			lastClock = allTimes[n-1]
+			lastDev = last.deviceName
 		}
 
-		out = append(out, models.DailySummaryRow{
+		if pn, err := strconv.Atoi(b.pin); err == nil {
+			pinNums[idx] = pn
+			pinIsNum[idx] = true
+		}
+		out[idx] = models.DailySummaryRow{
 			Date:         b.date,
 			PIN:          b.pin,
 			Name:         b.name,
 			Department:   b.dept,
-			FirstTime:    extractClock(first.Timestamp),
+			FirstTime:    allTimes[0],
 			LastTime:     lastClock,
-			FirstDevice:  first.DeviceName,
+			FirstDevice:  first.deviceName,
 			LastDevice:   lastDev,
-			PunchCount:   len(b.items),
+			PunchCount:   n,
 			WorkDuration: duration,
 			Abnormal:     abnormal,
 			AbnormalNote: abnormalNote,
 			AllTimes:     allTimes,
-		})
+		}
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -124,7 +186,18 @@ func BuildDailySummary(records []models.AttendanceRecord) []models.DailySummaryR
 		}
 		return out[i].PIN < out[j].PIN
 	})
+	_ = pinNums
+	_ = pinIsNum
 	return out
+}
+
+func formatHoursMins(mins int) string {
+	h := mins / 60
+	m := mins % 60
+	if m < 10 {
+		return strconv.Itoa(h) + "h 0" + strconv.Itoa(m) + "m"
+	}
+	return strconv.Itoa(h) + "h " + strconv.Itoa(m) + "m"
 }
 
 // ExportXLSX writes a dual-sheet Excel workbook:
@@ -154,35 +227,40 @@ func ExportXLSX(path string, records []models.AttendanceRecord) error {
 		_ = f.SetSheetName("Sheet1", summarySheet)
 	}
 	summaryHeaders := []string{"日期", "工号", "姓名", "部门", "首次打卡", "末次打卡", "打卡次数", "跨度时长", "状态提醒", "首次设备", "末次设备", "当日全部打卡"}
-	for col, h := range summaryHeaders {
-		cell, _ := excelize.CoordinatesToCellName(col+1, 1)
-		_ = f.SetCellValue(summarySheet, cell, h)
-		_ = f.SetCellStyle(summarySheet, cell, cell, headerStyle)
-	}
+	_ = f.SetSheetRow(summarySheet, "A1", &summaryHeaders)
+	_ = f.SetCellStyle(summarySheet, "A1", "L1", headerStyle)
 	_ = f.SetRowHeight(summarySheet, 1, 24)
 
 	daily := BuildDailySummary(records)
+	rowBuf1 := make([]any, 12)
 	for i, d := range daily {
 		row := i + 2
 		note := "正常"
 		if d.Abnormal {
 			note = d.AbnormalNote
 		}
-		vals := []any{
-			d.Date, d.PIN, d.Name, d.Department, d.FirstTime, d.LastTime,
-			d.PunchCount, d.WorkDuration, note,
-			d.FirstDevice, d.LastDevice, strings.Join(d.AllTimes, " / "),
-		}
-		for col, v := range vals {
-			cell, _ := excelize.CoordinatesToCellName(col+1, row)
-			_ = f.SetCellValue(summarySheet, cell, v)
-		}
-		startCell, _ := excelize.CoordinatesToCellName(1, row)
-		endCell, _ := excelize.CoordinatesToCellName(len(summaryHeaders), row)
-		if d.Abnormal {
-			_ = f.SetCellStyle(summarySheet, startCell, endCell, warnStyle)
-		} else {
-			_ = f.SetCellStyle(summarySheet, startCell, endCell, cellStyle)
+		rowBuf1[0] = d.Date
+		rowBuf1[1] = d.PIN
+		rowBuf1[2] = d.Name
+		rowBuf1[3] = d.Department
+		rowBuf1[4] = d.FirstTime
+		rowBuf1[5] = d.LastTime
+		rowBuf1[6] = d.PunchCount
+		rowBuf1[7] = d.WorkDuration
+		rowBuf1[8] = note
+		rowBuf1[9] = d.FirstDevice
+		rowBuf1[10] = d.LastDevice
+		rowBuf1[11] = strings.Join(d.AllTimes, " / ")
+		_ = f.SetSheetRow(summarySheet, "A"+strconv.Itoa(row), &rowBuf1)
+	}
+	if len(daily) > 0 {
+		lastRowStr := strconv.Itoa(len(daily) + 1)
+		_ = f.SetCellStyle(summarySheet, "A2", "L"+lastRowStr, cellStyle)
+		for i, d := range daily {
+			if d.Abnormal {
+				rStr := strconv.Itoa(i + 2)
+				_ = f.SetCellStyle(summarySheet, "A"+rStr, "L"+rStr, warnStyle)
+			}
 		}
 	}
 	for col, w := range map[string]float64{
@@ -199,23 +277,24 @@ func ExportXLSX(path string, records []models.AttendanceRecord) error {
 	const rawSheet = "原始打卡流水"
 	_, _ = f.NewSheet(rawSheet)
 	headers := []string{"工号", "姓名", "部门", "打卡时间", "设备名称", "设备编号", "验证方式", "考勤状态"}
-	for col, h := range headers {
-		cell, _ := excelize.CoordinatesToCellName(col+1, 1)
-		_ = f.SetCellValue(rawSheet, cell, h)
-		_ = f.SetCellStyle(rawSheet, cell, cell, headerStyle)
-	}
+	_ = f.SetSheetRow(rawSheet, "A1", &headers)
+	_ = f.SetCellStyle(rawSheet, "A1", "H1", headerStyle)
 	_ = f.SetRowHeight(rawSheet, 1, 24)
 
+	rowBuf2 := make([]any, 8)
 	for i, r := range records {
-		row := i + 2
-		vals := []any{r.PIN, r.Name, r.Department, r.Timestamp, r.DeviceName, r.SensorID, r.VerifyLabel, r.InOutLabel}
-		for col, v := range vals {
-			cell, _ := excelize.CoordinatesToCellName(col+1, row)
-			_ = f.SetCellValue(rawSheet, cell, v)
-		}
-		startCell, _ := excelize.CoordinatesToCellName(1, row)
-		endCell, _ := excelize.CoordinatesToCellName(len(headers), row)
-		_ = f.SetCellStyle(rawSheet, startCell, endCell, cellStyle)
+		rowBuf2[0] = r.PIN
+		rowBuf2[1] = r.Name
+		rowBuf2[2] = r.Department
+		rowBuf2[3] = r.Timestamp
+		rowBuf2[4] = r.DeviceName
+		rowBuf2[5] = r.SensorID
+		rowBuf2[6] = r.VerifyLabel
+		rowBuf2[7] = r.InOutLabel
+		_ = f.SetSheetRow(rawSheet, "A"+strconv.Itoa(i+2), &rowBuf2)
+	}
+	if len(records) > 0 {
+		_ = f.SetCellStyle(rawSheet, "A2", "H"+strconv.Itoa(len(records)+1), cellStyle)
 	}
 	for col, w := range map[string]float64{
 		"A": 12, "B": 14, "C": 15, "D": 22, "E": 24, "F": 10, "G": 12, "H": 12,

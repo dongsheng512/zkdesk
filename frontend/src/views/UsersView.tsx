@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowDownToLine,
@@ -121,6 +121,7 @@ export function UsersView({
 
   // Filters
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [filterDept, setFilterDept] = useState('');
   const [localDeviceFilter, setLocalDeviceFilter] = useState<string>(''); // '' | '__unassigned__' | <devId>
   const [localFilter, setLocalFilter] = useState<'all' | 'active' | 'resigned' | 'no_face' | 'no_fp'>('all');
@@ -338,7 +339,7 @@ export function UsersView({
   // ==================== Filtering ====================
   const matchSearchAndDept = (r: MergedUserRow) => {
     if (filterDept && r.department !== filterDept) return false;
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     if (!q) return true;
     return (
       r.pin.toLowerCase().includes(q) ||
@@ -388,7 +389,7 @@ export function UsersView({
       }
       return matchSearchAndDept(r);
     });
-  }, [localAllRows, localFilter, localDeviceFilter, enabledDevices, filterDept, query]);
+  }, [localAllRows, localFilter, localDeviceFilter, enabledDevices, filterDept, deferredQuery]);
 
   // 2. Real Inconsistencies / Reconciliation rows (Tab 2)
   const diffFilteredRows = useMemo(() => {
@@ -412,7 +413,7 @@ export function UsersView({
       }
       return matchSearchAndDept(r);
     });
-  }, [matrix.rows, diffFilter, diffDeviceFilter, filterDept, query]);
+  }, [matrix.rows, diffFilter, diffDeviceFilter, filterDept, deferredQuery]);
 
   // 3. Single-Device Roster rows (Tab 3)
   const activeDevAllRows = useMemo(() => {
@@ -434,7 +435,7 @@ export function UsersView({
       if (devFilter === 'resigned' && st !== 'resigned_present') return false;
       return matchSearchAndDept(r);
     });
-  }, [activeDevAllRows, activeDevice, devFilter, filterDept, query]);
+  }, [activeDevAllRows, activeDevice, devFilter, filterDept, deferredQuery]);
 
   const inspectedRow = useMemo(
     () => (inspectedPin ? (matrix.rows || []).find((r) => r.pin === inspectedPin) || null : null),
@@ -662,9 +663,12 @@ export function UsersView({
     });
   };
 
-  const handleConfirmMultiPush = async () => {
+  const handleConfirmMultiPush = async (overrideDeviceIds?: string[]) => {
     if (!pushModal) return;
-    if (pushModal.targetDeviceIds.length === 0) {
+    const rawTargets =
+      overrideDeviceIds && overrideDeviceIds.length > 0 ? overrideDeviceIds : pushModal.targetDeviceIds;
+    const targetIds = rawTargets.filter((id) => connectedDeviceIds.includes(id));
+    if (targetIds.length === 0) {
       onNotify('error', '请手动勾选至少一台已连接的目标考勤机');
       return;
     }
@@ -677,16 +681,20 @@ export function UsersView({
       onNotify('error', '当前没有可上传的员工');
       return;
     }
-    if (!ensureConnectedOrNotify(pushModal.targetDeviceIds)) return;
+    if (!ensureConnectedOrNotify(targetIds)) return;
 
-    saveLastDevices('push', pushModal.targetDeviceIds);
-    setMemoryVersion((v) => v + 1);
+    if (overrideDeviceIds && overrideDeviceIds.length > 0) {
+      setPushModal((cur) => (cur ? { ...cur, targetDeviceIds: targetIds, result: null } : null));
+    } else {
+      saveLastDevices('push', targetIds);
+      setMemoryVersion((v) => v + 1);
+    }
 
     setBusy(true);
     try {
       const res = await ZK.PushMasterToDevices({
         pins: pinsToPush,
-        deviceIds: pushModal.targetDeviceIds,
+        deviceIds: targetIds,
         syncInfo: pushModal.syncInfo,
         syncFp: pushModal.syncFP,
         syncFace: pushModal.syncFace,
@@ -701,7 +709,7 @@ export function UsersView({
         okDevs === totalDevs ? 'success' : 'info',
         `上传完成：${res.readBundles} 人 → ${okDevs}/${totalDevs} 台考勤机成功`
       );
-      const refreshed = await ZK.RefreshUsers(pushModal.targetDeviceIds, true);
+      const refreshed = await ZK.RefreshUsers(targetIds, true);
       onMatrixChange(refreshed);
       setSelectedPins([]);
     } catch (err: any) {
@@ -807,33 +815,44 @@ export function UsersView({
     });
   };
 
-  const handleConfirmMultiDelete = async () => {
+  const handleConfirmMultiDelete = async (overrideDeviceIds?: string[]) => {
     if (!deleteDevModal) return;
-    if (deleteDevModal.targetDeviceIds.length === 0) {
+    const rawTargets =
+      overrideDeviceIds && overrideDeviceIds.length > 0 ? overrideDeviceIds : deleteDevModal.targetDeviceIds;
+    const targetIds = rawTargets.filter((id) => connectedDeviceIds.includes(id));
+    if (targetIds.length === 0) {
       onNotify('error', '请手动勾选至少一台已连接的考勤机');
       return;
     }
-    if (!ensureConnectedOrNotify(deleteDevModal.targetDeviceIds)) return;
+    if (!ensureConnectedOrNotify(targetIds)) return;
 
-    saveLastDevices('delete', deleteDevModal.targetDeviceIds);
-    setMemoryVersion((v) => v + 1);
+    if (overrideDeviceIds && overrideDeviceIds.length > 0) {
+      setDeleteDevModal((cur) => (cur ? { ...cur, targetDeviceIds: targetIds, result: null } : null));
+    } else {
+      saveLastDevices('delete', targetIds);
+      setMemoryVersion((v) => v + 1);
+    }
 
     setBusy(true);
     try {
       const res = await ZK.DeleteUsers({
         pins: deleteDevModal.pins,
-        deviceIds: deleteDevModal.targetDeviceIds,
+        deviceIds: targetIds,
       });
       onAuditChanged();
-      const okCnt = (res || []).filter((r) => r.ok).length;
+      const list = res || [];
+      const okCnt = list.filter((r) => r.ok).length;
       onNotify(
-        okCnt === deleteDevModal.targetDeviceIds.length ? 'success' : 'info',
-        `已从 ${okCnt}/${deleteDevModal.targetDeviceIds.length} 台考勤机移除 ${deleteDevModal.pins.length} 人（本地主库已保留）`
+        okCnt === targetIds.length ? 'success' : 'info',
+        `已从 ${okCnt}/${targetIds.length} 台考勤机移除 ${deleteDevModal.pins.length} 人（本地主库已保留）`
       );
-      const devIds = deleteDevModal.targetDeviceIds;
-      setDeleteDevModal(null);
       setSelectedPins([]);
-      const refreshed = await ZK.RefreshUsers(devIds, true);
+      if (okCnt === targetIds.length) {
+        setDeleteDevModal(null);
+      } else {
+        setDeleteDevModal((cur) => (cur ? { ...cur, result: list } : null));
+      }
+      const refreshed = await ZK.RefreshUsers(targetIds, true);
       onMatrixChange(refreshed);
     } catch (err: any) {
       onNotify('error', `移除失败：${err?.message || err}`);
@@ -2125,13 +2144,13 @@ export function UsersView({
         memoryVersion={memoryVersion}
         pushModal={pushModal}
         setPushModal={setPushModal}
-        onConfirmPush={handleConfirmMultiPush}
+        onConfirmPush={(ids) => void handleConfirmMultiPush(ids)}
         pullModal={pullModal}
         setPullModal={setPullModal}
         onConfirmPull={handleConfirmMultiPull}
         deleteDevModal={deleteDevModal}
         setDeleteDevModal={setDeleteDevModal}
-        onConfirmDeleteDev={handleConfirmMultiDelete}
+        onConfirmDeleteDev={(ids) => void handleConfirmMultiDelete(ids)}
         deleteMasterPin={deleteMasterPin}
         setDeleteMasterPin={setDeleteMasterPin}
         onConfirmDeleteMaster={handleConfirmDeleteMaster}

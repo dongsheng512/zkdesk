@@ -37,6 +37,7 @@ func main() {
 		log.Fatalf("初始化数据目录失败: %v", err)
 	}
 	wm := worker.NewManager(dataDir)
+	defer wm.Shutdown()
 	zkSvc := service.NewZKService(st, wm)
 
 	app := application.New(application.Options{
@@ -48,7 +49,7 @@ func main() {
 		Assets: application.AssetOptions{
 			Handler: application.AssetFileServerFS(assets),
 		},
-		OnShutdown: func() {
+		PostShutdown: func() {
 			wm.Shutdown()
 		},
 		Mac: application.MacOptions{

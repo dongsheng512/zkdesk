@@ -1405,20 +1405,48 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 		}
 	}
 
-	results := make([]map[string]any, 0, len(rawBundles))
-	total := len(rawBundles)
-	for idx, rb := range rawBundles {
+	type bundleOutcome struct {
+		pin      string
+		faceB64  string
+		infoOK   bool
+		fpSynced int
+		faceOK   bool
+		errs     []string
+	}
+	outcomes := make([]bundleOutcome, 0, len(rawBundles))
+	for _, rb := range rawBundles {
 		b, ok := rb.(map[string]any)
 		if !ok {
 			continue
 		}
-		pin := paramStr(b, "pin", "")
+		outcomes = append(outcomes, bundleOutcome{
+			pin:     paramStr(b, "pin", ""),
+			faceB64: paramStr(b, "face_base64", ""),
+			errs:    make([]string, 0),
+		})
+	}
+	total := len(outcomes)
+
+	// Stage 1: User info + fingerprint templates (buffered with BeginBatchUpdate/BatchUpdate when supported).
+	batchMode := false
+	if total >= 3 && (syncInfo || syncFP) {
+		if r, err := invokeExact(h.disp, "BeginBatchUpdate", vI4(mn), vI4(1)); err == nil {
+			batchMode = boolVal(r)
+			_ = r.Clear()
+		}
+	}
+
+	outIdx := 0
+	for _, rb := range rawBundles {
+		b, ok := rb.(map[string]any)
+		if !ok {
+			continue
+		}
+		o := &outcomes[outIdx]
+		outIdx++
+		pin := o.pin
 		uname := paramStr(b, "name", "")
-		emitProgress(reqID, idx+1, total, fmt.Sprintf("正在同步写入 %s (%s) %d/%d...", uname, pin, idx+1, total))
-		infoOK := false
-		fpSynced := 0
-		faceOK := false
-		errs := make([]string, 0)
+		emitProgress(reqID, outIdx, total, fmt.Sprintf("正在同步写入 %s (%s) %d/%d...", uname, pin, outIdx, total))
 
 		if syncInfo {
 			upwd := paramStr(b, "password", "")
@@ -1444,7 +1472,7 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 			}
 			h.setStrCardNumber(card)
 			vPin, pPin := vBSTR(pin)
-			vName, pName := vBSTR(encodeZKStr(paramStr(b, "name", "")))
+			vName, pName := vBSTR(encodeZKStr(uname))
 			vPwd, pPwd := vBSTR(encodeZKStr(upwd))
 			r, err := invokeExact(h.disp, "SSR_SetUserInfo",
 				vI4(mn), vPin, vName, vPwd, vI4(int32(paramInt(b, "privilege", 0))), vBool(paramBool(b, "enabled", true)))
@@ -1452,12 +1480,12 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 			_ = ole.SysFreeString(pName)
 			_ = ole.SysFreeString(pPwd)
 			if err != nil {
-				errs = append(errs, "基础信息异常: "+err.Error())
+				o.errs = append(o.errs, "基础信息异常: "+err.Error())
 			} else {
-				infoOK = boolVal(r)
+				o.infoOK = boolVal(r)
 				_ = r.Clear()
-				if !infoOK {
-					errs = append(errs, fmt.Sprintf("基础信息写入失败(err=%d)", h.getLastError()))
+				if !o.infoOK {
+					o.errs = append(o.errs, fmt.Sprintf("基础信息写入失败(err=%d)", h.getLastError()))
 				}
 			}
 		}
@@ -1491,50 +1519,65 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 					_ = ole.SysFreeString(pPin)
 					_ = ole.SysFreeString(pTpl)
 					if okFP {
-						fpSynced++
+						o.fpSynced++
 					} else {
-						errs = append(errs, fmt.Sprintf("指纹#%d写入失败(err=%d)", fid, h.getLastError()))
+						o.errs = append(o.errs, fmt.Sprintf("指纹#%d写入失败(err=%d)", fid, h.getLastError()))
 					}
 				}
 			}
 		}
+	}
 
-		if syncFace {
-			if b64 := paramStr(b, "face_base64", ""); b64 != "" {
-				if !isSafeFileToken(pin) {
-					errs = append(errs, "人脸跳过: 非法工号")
-				} else if raw, err := base64.StdEncoding.DecodeString(b64); err != nil {
-					errs = append(errs, "人脸解码失败: "+err.Error())
+	if batchMode {
+		if r, err := invokeExact(h.disp, "BatchUpdate", vI4(mn)); err == nil {
+			_ = r.Clear()
+		}
+	}
+
+	// Stage 2: Face photos are sent outside batch mode so SendUserFacePhoto commits cleanly.
+	if syncFace {
+		for i := range outcomes {
+			o := &outcomes[i]
+			if o.faceB64 == "" {
+				continue
+			}
+			emitProgress(reqID, i+1, total, fmt.Sprintf("正在上传人脸 %s %d/%d...", o.pin, i+1, total))
+			if !isSafeFileToken(o.pin) {
+				o.errs = append(o.errs, "人脸跳过: 非法工号")
+			} else if raw, err := base64.StdEncoding.DecodeString(o.faceB64); err != nil {
+				o.errs = append(o.errs, "人脸解码失败: "+err.Error())
+			} else {
+				fp := filepath.Join(tempDir, o.pin+".jpg")
+				if err := os.WriteFile(fp, raw, 0o600); err != nil {
+					o.errs = append(o.errs, "临时写人脸失败: "+err.Error())
 				} else {
-					fp := filepath.Join(tempDir, pin+".jpg")
-					if err := os.WriteFile(fp, raw, 0o600); err != nil {
-						errs = append(errs, "临时写人脸失败: "+err.Error())
+					vPath, pPath := vBSTR(fp)
+					r, err := invokeExact(h.disp, "SendUserFacePhoto", vI4(mn), vPath)
+					_ = ole.SysFreeString(pPath)
+					_ = os.Remove(fp)
+					if err != nil {
+						o.errs = append(o.errs, "人脸上传异常: "+err.Error())
 					} else {
-						vPath, pPath := vBSTR(fp)
-						r, err := invokeExact(h.disp, "SendUserFacePhoto", vI4(mn), vPath)
-						_ = ole.SysFreeString(pPath)
-						_ = os.Remove(fp)
-						if err != nil {
-							errs = append(errs, "人脸上传异常: "+err.Error())
-						} else {
-							faceOK = boolVal(r)
-							_ = r.Clear()
-							if !faceOK {
-								errs = append(errs, fmt.Sprintf("人脸上传失败(err=%d)", h.getLastError()))
-							}
+						o.faceOK = boolVal(r)
+						_ = r.Clear()
+						if !o.faceOK {
+							o.errs = append(o.errs, fmt.Sprintf("人脸上传失败(err=%d)", h.getLastError()))
 						}
 					}
 				}
 			}
 		}
+	}
 
-		results = append(results, map[string]any{
-			"pin":       pin,
-			"info_ok":   infoOK,
-			"fp_synced": fpSynced,
-			"face_ok":   faceOK,
-			"errors":    errs,
-		})
+	results := make([]map[string]any, len(outcomes))
+	for i, o := range outcomes {
+		results[i] = map[string]any{
+			"pin":       o.pin,
+			"info_ok":   o.infoOK,
+			"fp_synced": o.fpSynced,
+			"face_ok":   o.faceOK,
+			"errors":    o.errs,
+		}
 	}
 
 	h.refreshData(mn)

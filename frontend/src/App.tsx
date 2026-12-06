@@ -114,6 +114,8 @@ export default function App() {
   const [logsDeviceNav, setLogsDeviceNav] = useState<{ deviceId: string; seq: number } | null>(null);
   const [usersDrawerDirty, setUsersDrawerDirty] = useState(false);
   const [pendingNavTab, setPendingNavTab] = useState<TabKey | null>(null);
+  const galleryStaleRef = useRef(false);
+  const logsStaleRef = useRef(false);
 
   const notify = useCallback((type: 'info' | 'success' | 'error', text: string) => {
     const id = ++toastSeqRef.current;
@@ -159,6 +161,9 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
+    let idleTimer: number | null = null;
+    let idleHandle: number | null = null;
+
     (async () => {
       try {
         const [devs, cachedSt, cachedMatrix, cachedLogs, cachedAudit] = await Promise.all([
@@ -174,7 +179,19 @@ export default function App() {
         setMatrix(cachedMatrix || emptyMatrix);
         setLogsData(cachedLogs || emptyLogs);
         setAuditLogs(cachedAudit || []);
-        await reloadGallery();
+
+        const scheduleGallery = () => {
+          if (mounted) void reloadGallery();
+        };
+        const w = window as Window & {
+          requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+          cancelIdleCallback?: (id: number) => void;
+        };
+        if (typeof w.requestIdleCallback === 'function') {
+          idleHandle = w.requestIdleCallback(scheduleGallery, { timeout: 600 });
+        } else {
+          idleTimer = window.setTimeout(scheduleGallery, 120);
+        }
       } catch (err: any) {
         if (mounted) notify('error', `初始化加载失败：${err?.message || err}`);
       }
@@ -213,6 +230,11 @@ export default function App() {
 
     return () => {
       mounted = false;
+      if (idleTimer !== null) window.clearTimeout(idleTimer);
+      const w = window as Window & { cancelIdleCallback?: (id: number) => void };
+      if (idleHandle !== null && typeof w.cancelIdleCallback === 'function') {
+        w.cancelIdleCallback(idleHandle);
+      }
       if (typeof offProgress === 'function') offProgress();
       if (typeof offReset === 'function') offReset();
     };
@@ -222,7 +244,13 @@ export default function App() {
     setPendingNavTab(null);
     setTab(next);
     if (next === 'faces') {
-      reloadGallery();
+      galleryStaleRef.current = false;
+      void reloadGallery();
+    } else if (next === 'logs') {
+      if (logsStaleRef.current) {
+        logsStaleRef.current = false;
+        ZK.GetLastLogs().then((l) => l && setLogsData(l)).catch(() => {});
+      }
     } else if (next === 'audit') {
       reloadAudit();
     }
@@ -776,8 +804,8 @@ export default function App() {
               onCancelAppTabLeave={handleCancelAppTabLeave}
               onMatrixChange={(m) => {
                 setMatrix(m);
-                reloadGallery();
-                ZK.GetLastLogs().then((l) => l && setLogsData(l)).catch(() => {});
+                galleryStaleRef.current = true;
+                logsStaleRef.current = true;
               }}
               onAuditChanged={reloadAudit}
               onOpenDevicePopover={openDevicePopover}

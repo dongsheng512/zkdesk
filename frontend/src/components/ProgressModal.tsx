@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { ProgressEvent } from '../../bindings/zk_mac/internal/models';
 
@@ -38,13 +38,19 @@ const NON_BLOCKING_TASKS = new Set([
 
 /**
  * Adaptive progress indicator:
- * - Read-only tasks use a collapsible non-blocking bottom-right floating bar so the window stays interactive.
+ * - Read-only tasks use a collapsible non-blocking floating bar promoted to the Top Layer
+ *   via popover="manual" so it never gets trapped beneath an open <dialog>'s backdrop.
  * - Write/delete hardware mutations keep the modal <dialog> (showModal) to prevent accidental edits.
  */
 export function ProgressModal({ progress }: ProgressModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const floatingRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const [collapsed, setCollapsed] = useState(false);
+
+  const supportsPopover =
+    typeof HTMLElement !== 'undefined' &&
+    Object.prototype.hasOwnProperty.call(HTMLElement.prototype, 'popover');
 
   const isNonBlocking = Boolean(progress && NON_BLOCKING_TASKS.has(progress.task));
   const modalOpen = Boolean(progress && !isNonBlocking);
@@ -68,6 +74,36 @@ export function ProgressModal({ progress }: ProgressModalProps) {
       dlg.close();
     }
   }, [modalOpen]);
+
+  useLayoutEffect(() => {
+    const el = floatingRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!el || !isNonBlocking || !progress) return;
+
+    if (supportsPopover && typeof el.showPopover === 'function') {
+      try {
+        if (!el.matches(':popover-open')) {
+          el.showPopover();
+        }
+      } catch {
+        el.classList.add(':popover-open');
+      }
+    } else {
+      el.classList.add(':popover-open');
+    }
+
+    return () => {
+      if (supportsPopover && typeof el.hidePopover === 'function') {
+        try {
+          if (el.matches(':popover-open')) {
+            el.hidePopover();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      el.classList.remove(':popover-open');
+    };
+  }, [isNonBlocking, progress?.task, Boolean(progress), supportsPopover]);
 
   const title = progress ? TASK_TITLES[progress.task] || '正在与考勤机通讯' : '正在处理';
   const showBar = Boolean(progress && progress.total > 1);
@@ -106,6 +142,8 @@ export function ProgressModal({ progress }: ProgressModalProps) {
 
       {isNonBlocking && progress && (
         <div
+          ref={floatingRef}
+          {...(supportsPopover ? { popover: 'manual' } : {})}
           className={`progress-floating-bar ${collapsed ? 'collapsed' : ''}`}
           role="status"
           aria-live="polite"

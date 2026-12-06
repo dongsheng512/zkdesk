@@ -31,23 +31,32 @@ func RepairZKName(s string) string {
 	if s == "" {
 		return s
 	}
-	raw := make([]byte, 0, len(s))
+	// Zero-allocation fast path: pure ASCII and normal UTF-8 CJK names exit immediately.
 	hasHigh := false
 	for _, r := range s {
 		if r <= 0xFF {
 			if r >= 0x80 {
 				hasHigh = true
 			}
-			raw = append(raw, byte(r))
-		} else if b, ok := cp1252RuneToByte[r]; ok {
+		} else if _, ok := cp1252RuneToByte[r]; ok {
 			hasHigh = true
-			raw = append(raw, b)
 		} else {
 			return s
 		}
 	}
 	if !hasHigh {
 		return s
+	}
+
+	raw := make([]byte, 0, len(s))
+	for _, r := range s {
+		if r <= 0xFF {
+			raw = append(raw, byte(r))
+		} else if b, ok := cp1252RuneToByte[r]; ok {
+			raw = append(raw, b)
+		} else {
+			return s
+		}
 	}
 
 	out, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw)
@@ -93,6 +102,7 @@ func (s *Store) RepairMojibakeCache() int {
 		}
 		if changed {
 			_ = writeJSONDurable(s.MasterUsersPath(), mf)
+			s.masterLoaded = false
 		}
 	}
 
@@ -111,7 +121,8 @@ func (s *Store) RepairMojibakeCache() int {
 			snaps[devID] = snap
 		}
 		if changed {
-			_ = writeJSONAtomic(s.snapshotsPath(), snaps)
+			_ = writeJSONCompactAtomic(s.snapshotsPath(), snaps)
+			s.snapshotsLoaded = false
 		}
 	}
 
@@ -127,7 +138,8 @@ func (s *Store) RepairMojibakeCache() int {
 			}
 		}
 		if changed {
-			_ = writeJSONAtomic(s.archiveLogsPath(), arch)
+			_ = writeJSONCompactAtomic(s.archiveLogsPath(), arch)
+			s.archiveLoaded = false
 		}
 	}
 
@@ -150,7 +162,8 @@ func (s *Store) RepairMojibakeCache() int {
 			}
 		}
 		if changed {
-			_ = writeJSONAtomic(s.logsPath(), last)
+			_ = writeJSONCompactAtomic(s.logsPath(), last)
+			s.lastLogsLoaded = false
 		}
 	}
 

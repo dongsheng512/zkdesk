@@ -176,6 +176,7 @@ func (s *ZKService) DownloadAllFaces(deviceID string, pins []string) (models.Dow
 		s.emitProgress("faces", "批量下载失败: "+err.Error(), 0, 1, true)
 		return models.DownloadFacesResponse{}, err
 	}
+	s.store.InvalidateFaceIndex()
 
 	failedPINs := make([]string, 0, len(resp.Failed))
 	for _, f := range resp.Failed {

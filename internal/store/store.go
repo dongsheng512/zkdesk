@@ -62,10 +62,75 @@ func sanitizeBackupLabel(label string) string {
 	return out
 }
 
+type faceEntry struct {
+	path string
+	size int64
+}
+
+type fileStamp struct {
+	modUnixNano int64
+	size        int64
+}
+
+func statFileStamp(path string) (fileStamp, bool) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return fileStamp{}, false
+	}
+	return fileStamp{modUnixNano: fi.ModTime().UnixNano(), size: fi.Size()}, true
+}
+
+func isArchiveSortedDesc(recs []models.AttendanceRecord) bool {
+	for i := 1; i < len(recs); i++ {
+		if recs[i-1].Timestamp < recs[i].Timestamp {
+			return false
+		}
+	}
+	return true
+}
+
 // Store manages local JSON persistence, face photo cache, and pre-write backups.
 type Store struct {
 	mu      sync.RWMutex
 	dataDir string
+
+	devicesLoaded bool
+	devicesStamp  fileStamp
+	devicesCache  []models.DeviceConfig
+
+	statusesLoaded bool
+	statusesStamp  fileStamp
+	statusesCache  map[string]models.DeviceStatus
+
+	snapshotsLoaded bool
+	snapshotsStamp  fileStamp
+	snapshotsCache  map[string]models.DeviceUserSnapshot
+
+	lastLogsLoaded bool
+	lastLogsStamp  fileStamp
+	lastLogsCache  models.PullLogsResponse
+
+	archiveLoaded bool
+	archiveStamp  fileStamp
+	archiveCache  attendanceArchiveFile
+	archiveSorted bool
+
+	opLogsLoaded bool
+	opLogsStamp  fileStamp
+	opLogsCache  []models.OperationLog
+
+	profilesLoaded bool
+	profilesStamp  fileStamp
+	profilesCache  map[string]models.UserProfile
+
+	masterLoaded bool
+	masterStamp  fileStamp
+	masterCache  masterUsersFile
+
+	faceMu      sync.RWMutex
+	faceIndexed bool
+	faceDirs    []string
+	faceIndex   map[string]map[string]faceEntry
 }
 
 func New(dataDir string) (*Store, error) {
@@ -101,7 +166,21 @@ func New(dataDir string) (*Store, error) {
 	} {
 		_ = os.Chmod(p, 0o600)
 	}
-	s.RepairMojibakeCache()
+
+	marker := filepath.Join(dataDir, "cache", ".mojibake_checked_v1")
+	if _, err := os.Stat(marker); os.IsNotExist(err) {
+		hasExistingData := false
+		for _, p := range []string{s.MasterUsersPath(), s.snapshotsPath(), s.archiveLogsPath(), s.logsPath()} {
+			if _, stErr := os.Stat(p); stErr == nil {
+				hasExistingData = true
+				break
+			}
+		}
+		if hasExistingData {
+			s.RepairMojibakeCache()
+			_ = os.WriteFile(marker, []byte("1"), 0o600)
+		}
+	}
 	return s, nil
 }
 
@@ -121,11 +200,7 @@ func defaultDevices() []models.DeviceConfig {
 	return []models.DeviceConfig{}
 }
 
-func writeJSONAtomic(path string, v any) error {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
+func writeBytesAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -149,6 +224,22 @@ func writeJSONAtomic(path string, v any) error {
 	return os.Rename(tmp, path)
 }
 
+func writeJSONAtomic(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeBytesAtomic(path, data)
+}
+
+func writeJSONCompactAtomic(path string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writeBytesAtomic(path, data)
+}
+
 // writeJSONDurable keeps a rolling .bak copy of the previous valid file before fsync + atomic rename.
 func writeJSONDurable(path string, v any) error {
 	if prev, err := os.ReadFile(path); err == nil && len(prev) > 2 && json.Valid(prev) {
@@ -165,48 +256,129 @@ func readJSON(path string, dst any) error {
 	return json.Unmarshal(data, dst)
 }
 
+func cloneDevicesSlice(src []models.DeviceConfig) []models.DeviceConfig {
+	if src == nil {
+		return []models.DeviceConfig{}
+	}
+	out := make([]models.DeviceConfig, len(src))
+	copy(out, src)
+	return out
+}
+
 func (s *Store) LoadDevices() ([]models.DeviceConfig, error) {
+	path := s.devicesPath()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	stamp, ok := statFileStamp(path)
+	if s.devicesLoaded && ok && stamp == s.devicesStamp {
+		out := cloneDevicesSlice(s.devicesCache)
+		s.mu.RUnlock()
+		return out, nil
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stamp, ok = statFileStamp(path)
+	if s.devicesLoaded && ok && stamp == s.devicesStamp {
+		return cloneDevicesSlice(s.devicesCache), nil
+	}
 	var list []models.DeviceConfig
-	if err := readJSON(s.devicesPath(), &list); err != nil {
+	if err := readJSON(path, &list); err != nil {
 		if os.IsNotExist(err) {
 			return defaultDevices(), nil
 		}
 		return nil, err
 	}
+	if ok {
+		s.devicesCache = cloneDevicesSlice(list)
+		s.devicesStamp = stamp
+		s.devicesLoaded = true
+	}
 	return list, nil
 }
 
 func (s *Store) SaveDevices(list []models.DeviceConfig) error {
+	path := s.devicesPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return writeJSONAtomic(s.devicesPath(), list)
+	if err := writeJSONAtomic(path, list); err != nil {
+		return err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.devicesCache = cloneDevicesSlice(list)
+		s.devicesStamp = stamp
+		s.devicesLoaded = true
+	} else {
+		s.devicesLoaded = false
+	}
+	return nil
 }
 
-func (s *Store) LoadStatuses() map[string]models.DeviceStatus {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func cloneStatusesMap(src map[string]models.DeviceStatus) map[string]models.DeviceStatus {
+	out := make(map[string]models.DeviceStatus, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) loadStatusesLocked() map[string]models.DeviceStatus {
+	path := s.statusesPath()
+	stamp, ok := statFileStamp(path)
+	if s.statusesLoaded && ok && stamp == s.statusesStamp {
+		return s.statusesCache
+	}
 	m := map[string]models.DeviceStatus{}
-	_ = readJSON(s.statusesPath(), &m)
+	if err := readJSON(path, &m); err == nil && ok {
+		s.statusesCache = m
+		s.statusesStamp = stamp
+		s.statusesLoaded = true
+		return m
+	}
 	return m
 }
 
-func (s *Store) SaveStatus(st models.DeviceStatus) error {
+func (s *Store) LoadStatuses() map[string]models.DeviceStatus {
+	path := s.statusesPath()
+	s.mu.RLock()
+	stamp, ok := statFileStamp(path)
+	if s.statusesLoaded && ok && stamp == s.statusesStamp {
+		out := cloneStatusesMap(s.statusesCache)
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := map[string]models.DeviceStatus{}
-	_ = readJSON(s.statusesPath(), &m)
+	return cloneStatusesMap(s.loadStatusesLocked())
+}
+
+func (s *Store) SaveStatus(st models.DeviceStatus) error {
+	path := s.statusesPath()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := cloneStatusesMap(s.loadStatusesLocked())
 	m[st.DeviceID] = st
-	return writeJSONAtomic(s.statusesPath(), m)
+	if err := writeJSONCompactAtomic(path, m); err != nil {
+		return err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.statusesCache = m
+		s.statusesStamp = stamp
+		s.statusesLoaded = true
+	} else {
+		s.statusesLoaded = false
+	}
+	return nil
 }
 
 // ResetAllConnectedStatuses marks every cached device status as disconnected in a single atomic write.
 func (s *Store) ResetAllConnectedStatuses() (map[string]models.DeviceStatus, error) {
+	path := s.statusesPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := map[string]models.DeviceStatus{}
-	_ = readJSON(s.statusesPath(), &m)
+	m := cloneStatusesMap(s.loadStatusesLocked())
 	changed := false
 	for id, st := range m {
 		if st.Connected || st.Error != "" {
@@ -217,28 +389,77 @@ func (s *Store) ResetAllConnectedStatuses() (map[string]models.DeviceStatus, err
 		}
 	}
 	if changed {
-		if err := writeJSONAtomic(s.statusesPath(), m); err != nil {
+		if err := writeJSONCompactAtomic(path, m); err != nil {
 			return m, err
 		}
+		if stamp, ok := statFileStamp(path); ok {
+			s.statusesCache = m
+			s.statusesStamp = stamp
+			s.statusesLoaded = true
+		} else {
+			s.statusesLoaded = false
+		}
 	}
-	return m, nil
+	return cloneStatusesMap(m), nil
 }
 
-func (s *Store) LoadSnapshots() map[string]models.DeviceUserSnapshot {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func cloneSnapshotsMap(src map[string]models.DeviceUserSnapshot) map[string]models.DeviceUserSnapshot {
+	out := make(map[string]models.DeviceUserSnapshot, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) loadSnapshotsLocked() map[string]models.DeviceUserSnapshot {
+	path := s.snapshotsPath()
+	stamp, ok := statFileStamp(path)
+	if s.snapshotsLoaded && ok && stamp == s.snapshotsStamp {
+		return s.snapshotsCache
+	}
 	m := map[string]models.DeviceUserSnapshot{}
-	_ = readJSON(s.snapshotsPath(), &m)
+	if err := readJSON(path, &m); err == nil && ok {
+		s.snapshotsCache = m
+		s.snapshotsStamp = stamp
+		s.snapshotsLoaded = true
+		return m
+	}
 	return m
 }
 
-func (s *Store) SaveSnapshot(snap models.DeviceUserSnapshot) error {
+func (s *Store) LoadSnapshots() map[string]models.DeviceUserSnapshot {
+	path := s.snapshotsPath()
+	s.mu.RLock()
+	stamp, ok := statFileStamp(path)
+	if s.snapshotsLoaded && ok && stamp == s.snapshotsStamp {
+		out := cloneSnapshotsMap(s.snapshotsCache)
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := map[string]models.DeviceUserSnapshot{}
-	_ = readJSON(s.snapshotsPath(), &m)
+	return cloneSnapshotsMap(s.loadSnapshotsLocked())
+}
+
+func (s *Store) SaveSnapshot(snap models.DeviceUserSnapshot) error {
+	path := s.snapshotsPath()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := cloneSnapshotsMap(s.loadSnapshotsLocked())
 	m[snap.DeviceID] = snap
-	return writeJSONAtomic(s.snapshotsPath(), m)
+	if err := writeJSONCompactAtomic(path, m); err != nil {
+		return err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.snapshotsCache = m
+		s.snapshotsStamp = stamp
+		s.snapshotsLoaded = true
+	} else {
+		s.snapshotsLoaded = false
+	}
+	return nil
 }
 
 // DeleteDeviceCache removes orphaned status and snapshot entries for a deleted device.
@@ -246,46 +467,97 @@ func (s *Store) DeleteDeviceCache(deviceID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	statuses := map[string]models.DeviceStatus{}
-	if err := readJSON(s.statusesPath(), &statuses); err == nil {
-		if _, exists := statuses[deviceID]; exists {
-			delete(statuses, deviceID)
-			if err := writeJSONAtomic(s.statusesPath(), statuses); err != nil {
-				return err
-			}
+	statuses := cloneStatusesMap(s.loadStatusesLocked())
+	if _, exists := statuses[deviceID]; exists {
+		delete(statuses, deviceID)
+		if err := writeJSONCompactAtomic(s.statusesPath(), statuses); err != nil {
+			return err
+		}
+		if stamp, ok := statFileStamp(s.statusesPath()); ok {
+			s.statusesCache = statuses
+			s.statusesStamp = stamp
+			s.statusesLoaded = true
+		} else {
+			s.statusesLoaded = false
 		}
 	}
 
-	snaps := map[string]models.DeviceUserSnapshot{}
-	if err := readJSON(s.snapshotsPath(), &snaps); err == nil {
-		if _, exists := snaps[deviceID]; exists {
-			delete(snaps, deviceID)
-			if err := writeJSONAtomic(s.snapshotsPath(), snaps); err != nil {
-				return err
-			}
+	snaps := cloneSnapshotsMap(s.loadSnapshotsLocked())
+	if _, exists := snaps[deviceID]; exists {
+		delete(snaps, deviceID)
+		if err := writeJSONCompactAtomic(s.snapshotsPath(), snaps); err != nil {
+			return err
+		}
+		if stamp, ok := statFileStamp(s.snapshotsPath()); ok {
+			s.snapshotsCache = snaps
+			s.snapshotsStamp = stamp
+			s.snapshotsLoaded = true
+		} else {
+			s.snapshotsLoaded = false
 		}
 	}
 	return nil
 }
 
 func (s *Store) SaveLastLogs(resp models.PullLogsResponse) error {
+	path := s.logsPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return writeJSONAtomic(s.logsPath(), resp)
+	if err := writeJSONCompactAtomic(path, resp); err != nil {
+		return err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.lastLogsCache = resp
+		s.lastLogsStamp = stamp
+		s.lastLogsLoaded = true
+	} else {
+		s.lastLogsLoaded = false
+	}
+	return nil
 }
 
-func (s *Store) LoadLastLogs() models.PullLogsResponse {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var resp models.PullLogsResponse
-	_ = readJSON(s.logsPath(), &resp)
+func cloneLastLogs(resp models.PullLogsResponse) models.PullLogsResponse {
 	if resp.Records == nil {
 		resp.Records = []models.AttendanceRecord{}
+	} else {
+		recs := make([]models.AttendanceRecord, len(resp.Records))
+		copy(recs, resp.Records)
+		resp.Records = recs
 	}
 	if resp.Summaries == nil {
 		resp.Summaries = []models.PullLogsDeviceSummary{}
+	} else {
+		sums := make([]models.PullLogsDeviceSummary, len(resp.Summaries))
+		copy(sums, resp.Summaries)
+		resp.Summaries = sums
 	}
 	return resp
+}
+
+func (s *Store) LoadLastLogs() models.PullLogsResponse {
+	path := s.logsPath()
+	s.mu.RLock()
+	stamp, ok := statFileStamp(path)
+	if s.lastLogsLoaded && ok && stamp == s.lastLogsStamp {
+		out := cloneLastLogs(s.lastLogsCache)
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stamp, ok = statFileStamp(path)
+	if s.lastLogsLoaded && ok && stamp == s.lastLogsStamp {
+		return cloneLastLogs(s.lastLogsCache)
+	}
+	var resp models.PullLogsResponse
+	if err := readJSON(path, &resp); err == nil && ok {
+		s.lastLogsCache = resp
+		s.lastLogsStamp = stamp
+		s.lastLogsLoaded = true
+	}
+	return cloneLastLogs(resp)
 }
 
 // DeviceFaceDir returns the cached face directory for a device (or "custom"/"master" for local uploads).
@@ -305,12 +577,152 @@ func (s *Store) SaveFaceJPEG(deviceID, pin string, jpegBytes []byte) (string, er
 	if err := ValidatePIN(pin); err != nil {
 		return "", err
 	}
+	trimmedPIN := strings.TrimSpace(pin)
 	dir := s.DeviceFaceDir(deviceID)
-	dest := filepath.Join(dir, fmt.Sprintf("%s.jpg", strings.TrimSpace(pin)))
+	dest := filepath.Join(dir, trimmedPIN+".jpg")
 	if err := os.WriteFile(dest, jpegBytes, 0o600); err != nil {
 		return "", err
 	}
+
+	s.faceMu.Lock()
+	if s.faceIndexed && len(jpegBytes) > 0 {
+		if s.faceIndex == nil {
+			s.faceIndex = make(map[string]map[string]faceEntry)
+		}
+		byPIN, ok := s.faceIndex[deviceID]
+		if !ok {
+			byPIN = make(map[string]faceEntry)
+			s.faceIndex[deviceID] = byPIN
+			s.faceDirs = append(s.faceDirs, deviceID)
+			sort.Strings(s.faceDirs)
+		}
+		byPIN[trimmedPIN] = faceEntry{path: dest, size: int64(len(jpegBytes))}
+	}
+	s.faceMu.Unlock()
 	return dest, nil
+}
+
+// InvalidateFaceIndex clears the cached local face photo directory index so external
+// directory writes (e.g. worker batch downloads) become visible on the next lookup.
+func (s *Store) InvalidateFaceIndex() {
+	s.faceMu.Lock()
+	s.faceIndexed = false
+	s.faceDirs = nil
+	s.faceIndex = nil
+	s.faceMu.Unlock()
+}
+
+func (s *Store) rebuildFaceIndexLocked() {
+	facesDir := s.FacesDir()
+	entries, err := os.ReadDir(facesDir)
+	if err != nil {
+		s.faceIndex = map[string]map[string]faceEntry{}
+		s.faceDirs = nil
+		s.faceIndexed = true
+		return
+	}
+
+	dirs := make([]string, 0, len(entries))
+	idx := make(map[string]map[string]faceEntry, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		devID := e.Name()
+		if ValidateDeviceID(devID) != nil {
+			continue
+		}
+		devDir := filepath.Join(facesDir, devID)
+		subEntries, err := os.ReadDir(devDir)
+		if err != nil {
+			continue
+		}
+		byPIN := make(map[string]faceEntry, len(subEntries))
+		for _, fe := range subEntries {
+			if fe.IsDir() {
+				continue
+			}
+			name := fe.Name()
+			if !strings.HasSuffix(name, ".jpg") {
+				continue
+			}
+			pin := strings.TrimSuffix(name, ".jpg")
+			info, err := fe.Info()
+			if err != nil || info.Size() <= 0 {
+				continue
+			}
+			byPIN[pin] = faceEntry{path: filepath.Join(devDir, name), size: info.Size()}
+		}
+		dirs = append(dirs, devID)
+		idx[devID] = byPIN
+	}
+	sort.Strings(dirs)
+	s.faceDirs = dirs
+	s.faceIndex = idx
+	s.faceIndexed = true
+}
+
+func (s *Store) lookupLocalFaceLocked(pin string, preferredDevIDs ...string) (path string, sourceDev string, size int64) {
+	if byPIN, ok := s.faceIndex["master"]; ok {
+		if ent := byPIN[pin]; ent.size > 0 {
+			return ent.path, "master", ent.size
+		}
+	}
+	for i, devID := range preferredDevIDs {
+		if devID == "" || devID == "master" || ValidateDeviceID(devID) != nil {
+			continue
+		}
+		dup := false
+		for j := 0; j < i; j++ {
+			if preferredDevIDs[j] == devID {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if byPIN, ok := s.faceIndex[devID]; ok {
+			if ent := byPIN[pin]; ent.size > 0 {
+				return ent.path, devID, ent.size
+			}
+		}
+	}
+	customAlready := false
+	for _, id := range preferredDevIDs {
+		if id == "custom" {
+			customAlready = true
+			break
+		}
+	}
+	if !customAlready {
+		if byPIN, ok := s.faceIndex["custom"]; ok {
+			if ent := byPIN[pin]; ent.size > 0 {
+				return ent.path, "custom", ent.size
+			}
+		}
+	}
+	for _, devID := range s.faceDirs {
+		if devID == "master" || devID == "custom" {
+			continue
+		}
+		seen := false
+		for _, id := range preferredDevIDs {
+			if id == devID {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		if byPIN, ok := s.faceIndex[devID]; ok {
+			if ent := byPIN[pin]; ent.size > 0 {
+				return ent.path, devID, ent.size
+			}
+		}
+	}
+	return "", "", 0
 }
 
 // FindLocalFace looks up a cached face JPEG for a PIN, preferring preferredDevID if specified.
@@ -319,49 +731,21 @@ func (s *Store) FindLocalFace(pin string, preferredDevIDs ...string) (path strin
 		return "", "", 0
 	}
 	pin = strings.TrimSpace(pin)
-	checked := map[string]bool{}
-	tryDev := func(devID string) bool {
-		if devID == "" || checked[devID] || ValidateDeviceID(devID) != nil {
-			return false
-		}
-		checked[devID] = true
-		p := filepath.Join(s.FacesDir(), devID, fmt.Sprintf("%s.jpg", pin))
-		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 0 {
-			path = p
-			sourceDev = devID
-			size = fi.Size()
-			return true
-		}
-		return false
-	}
 
-	if tryDev("master") {
+	s.faceMu.RLock()
+	if s.faceIndexed {
+		path, sourceDev, size = s.lookupLocalFaceLocked(pin, preferredDevIDs...)
+		s.faceMu.RUnlock()
 		return
 	}
-	for _, id := range preferredDevIDs {
-		if tryDev(id) {
-			return
-		}
+	s.faceMu.RUnlock()
+
+	s.faceMu.Lock()
+	if !s.faceIndexed {
+		s.rebuildFaceIndexLocked()
 	}
-	if tryDev("custom") {
-		return
-	}
-	entries, err := os.ReadDir(s.FacesDir())
-	if err != nil {
-		return
-	}
-	names := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() {
-			names = append(names, e.Name())
-		}
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		if tryDev(name) {
-			return
-		}
-	}
+	path, sourceDev, size = s.lookupLocalFaceLocked(pin, preferredDevIDs...)
+	s.faceMu.Unlock()
 	return
 }
 
@@ -395,14 +779,59 @@ func attendanceKey(r models.AttendanceRecord) string {
 	return r.DeviceID + "|" + r.PIN + "|" + r.Timestamp
 }
 
+func (s *Store) loadArchiveLocked() attendanceArchiveFile {
+	path := s.archiveLogsPath()
+	stamp, ok := statFileStamp(path)
+	if s.archiveLoaded && ok && stamp == s.archiveStamp {
+		return s.archiveCache
+	}
+	var cur attendanceArchiveFile
+	if err := readJSON(path, &cur); err == nil && ok {
+		s.archiveCache = cur
+		s.archiveStamp = stamp
+		s.archiveSorted = isArchiveSortedDesc(cur.Records)
+		s.archiveLoaded = true
+		return cur
+	}
+	return cur
+}
+
+func (s *Store) saveArchiveCacheLocked(cur attendanceArchiveFile, sorted bool) {
+	if stamp, ok := statFileStamp(s.archiveLogsPath()); ok {
+		s.archiveCache = cur
+		s.archiveStamp = stamp
+		s.archiveSorted = sorted
+		s.archiveLoaded = true
+	} else {
+		s.archiveLoaded = false
+	}
+}
+
+// ArchiveCount returns the total archived record count and last update timestamp in O(1) when cached.
+func (s *Store) ArchiveCount() (int, string) {
+	path := s.archiveLogsPath()
+	s.mu.RLock()
+	stamp, ok := statFileStamp(path)
+	if s.archiveLoaded && ok && stamp == s.archiveStamp {
+		n, upd := len(s.archiveCache.Records), s.archiveCache.UpdatedAt
+		s.mu.RUnlock()
+		return n, upd
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.loadArchiveLocked()
+	return len(cur.Records), cur.UpdatedAt
+}
+
 // MergeAttendanceArchive deduplicates and appends new records into the persistent archive.
 // Returns (addedNewCount, totalArchiveCount, error).
 func (s *Store) MergeAttendanceArchive(incoming []models.AttendanceRecord) (int, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var cur attendanceArchiveFile
-	_ = readJSON(s.archiveLogsPath(), &cur)
+	cur := s.loadArchiveLocked()
 
 	byKey := make(map[string]models.AttendanceRecord, len(cur.Records)+len(incoming))
 	for _, r := range cur.Records {
@@ -436,20 +865,14 @@ func (s *Store) MergeAttendanceArchive(incoming []models.AttendanceRecord) (int,
 
 	cur.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 	cur.Records = merged
-	if err := writeJSONAtomic(s.archiveLogsPath(), cur); err != nil {
+	if err := writeJSONCompactAtomic(s.archiveLogsPath(), cur); err != nil {
 		return 0, 0, err
 	}
+	s.saveArchiveCacheLocked(cur, true)
 	return added, len(merged), nil
 }
 
-// QueryAttendanceArchive filters archived records by optional date range and device IDs.
-func (s *Store) QueryAttendanceArchive(startDate, endDate string, deviceIDs []string) ([]models.AttendanceRecord, int, string) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var cur attendanceArchiveFile
-	_ = readJSON(s.archiveLogsPath(), &cur)
-
+func queryArchiveSlice(cur attendanceArchiveFile, sorted bool, startDate, endDate string, deviceIDs []string) ([]models.AttendanceRecord, int, string) {
 	startTS := startDate
 	if len(startTS) == 10 {
 		startTS += " 00:00:00"
@@ -458,16 +881,67 @@ func (s *Store) QueryAttendanceArchive(startDate, endDate string, deviceIDs []st
 	if len(endTS) == 10 {
 		endTS += " 23:59:59"
 	}
-	devFilter := map[string]bool{}
+
+	var singleDev string
+	var devFilter map[string]bool
 	for _, id := range deviceIDs {
-		if id != "" {
+		if id == "" {
+			continue
+		}
+		if singleDev == "" && devFilter == nil {
+			singleDev = id
+		} else {
+			if devFilter == nil {
+				devFilter = map[string]bool{singleDev: true}
+				singleDev = ""
+			}
 			devFilter[id] = true
 		}
 	}
 
+	recs := cur.Records
+	lo, hi := 0, len(recs)
+	if sorted && len(recs) > 0 {
+		if startTS != "" {
+			hi = sort.Search(len(recs), func(i int) bool {
+				return recs[i].Timestamp < startTS
+			})
+		}
+		if endTS != "" && hi > 0 {
+			lo = sort.Search(hi, func(i int) bool {
+				return recs[i].Timestamp <= endTS
+			})
+		}
+		if lo >= hi {
+			return []models.AttendanceRecord{}, len(recs), cur.UpdatedAt
+		}
+		sub := recs[lo:hi]
+		if singleDev == "" && len(devFilter) == 0 {
+			out := make([]models.AttendanceRecord, len(sub))
+			copy(out, sub)
+			return out, len(recs), cur.UpdatedAt
+		}
+		out := make([]models.AttendanceRecord, 0, len(sub)/2+1)
+		for _, r := range sub {
+			if singleDev != "" {
+				if r.DeviceID != singleDev {
+					continue
+				}
+			} else if !devFilter[r.DeviceID] {
+				continue
+			}
+			out = append(out, r)
+		}
+		return out, len(recs), cur.UpdatedAt
+	}
+
 	out := make([]models.AttendanceRecord, 0)
-	for _, r := range cur.Records {
-		if len(devFilter) > 0 && !devFilter[r.DeviceID] {
+	for _, r := range recs {
+		if singleDev != "" {
+			if r.DeviceID != singleDev {
+				continue
+			}
+		} else if len(devFilter) > 0 && !devFilter[r.DeviceID] {
 			continue
 		}
 		if startTS != "" && r.Timestamp < startTS {
@@ -478,17 +952,28 @@ func (s *Store) QueryAttendanceArchive(startDate, endDate string, deviceIDs []st
 		}
 		out = append(out, r)
 	}
-	return out, len(cur.Records), cur.UpdatedAt
+	return out, len(recs), cur.UpdatedAt
 }
 
-// GetAttendanceArchiveOverview aggregates per-device record counts and earliest/latest date coverage.
-func (s *Store) GetAttendanceArchiveOverview() models.ArchiveOverviewResponse {
+// QueryAttendanceArchive filters archived records by optional date range and device IDs.
+func (s *Store) QueryAttendanceArchive(startDate, endDate string, deviceIDs []string) ([]models.AttendanceRecord, int, string) {
+	path := s.archiveLogsPath()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	stamp, ok := statFileStamp(path)
+	if s.archiveLoaded && ok && stamp == s.archiveStamp {
+		out, total, upd := queryArchiveSlice(s.archiveCache, s.archiveSorted, startDate, endDate, deviceIDs)
+		s.mu.RUnlock()
+		return out, total, upd
+	}
+	s.mu.RUnlock()
 
-	var cur attendanceArchiveFile
-	_ = readJSON(s.archiveLogsPath(), &cur)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.loadArchiveLocked()
+	return queryArchiveSlice(cur, s.archiveSorted, startDate, endDate, deviceIDs)
+}
 
+func computeArchiveOverview(cur attendanceArchiveFile) models.ArchiveOverviewResponse {
 	resp := models.ArchiveOverviewResponse{
 		TotalRecords: len(cur.Records),
 		UpdatedAt:    cur.UpdatedAt,
@@ -549,6 +1034,23 @@ func (s *Store) GetAttendanceArchiveOverview() models.ArchiveOverviewResponse {
 	return resp
 }
 
+// GetAttendanceArchiveOverview aggregates per-device record counts and earliest/latest date coverage.
+func (s *Store) GetAttendanceArchiveOverview() models.ArchiveOverviewResponse {
+	path := s.archiveLogsPath()
+	s.mu.RLock()
+	stamp, ok := statFileStamp(path)
+	if s.archiveLoaded && ok && stamp == s.archiveStamp {
+		resp := computeArchiveOverview(s.archiveCache)
+		s.mu.RUnlock()
+		return resp
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return computeArchiveOverview(s.loadArchiveLocked())
+}
+
 func matchPruneRecord(r models.AttendanceRecord, cutoffTS, deviceID string) bool {
 	if deviceID != "" && r.DeviceID != deviceID {
 		return false
@@ -556,19 +1058,7 @@ func matchPruneRecord(r models.AttendanceRecord, cutoffTS, deviceID string) bool
 	return r.Timestamp != "" && r.Timestamp < cutoffTS
 }
 
-// PreviewPruneAttendanceArchive computes how many local archived records fall strictly before beforeDate (YYYY-MM-DD).
-func (s *Store) PreviewPruneAttendanceArchive(beforeDate, deviceID string) (models.PruneArchivePreview, error) {
-	if len(beforeDate) != 10 {
-		return models.PruneArchivePreview{}, fmt.Errorf("请选择有效的截止日期 (YYYY-MM-DD)")
-	}
-	cutoffTS := beforeDate + " 00:00:00"
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var cur attendanceArchiveFile
-	_ = readJSON(s.archiveLogsPath(), &cur)
-
+func computePrunePreview(cur attendanceArchiveFile, beforeDate, cutoffTS, deviceID string) models.PruneArchivePreview {
 	prev := models.PruneArchivePreview{
 		BeforeDate:  beforeDate,
 		DeviceID:    deviceID,
@@ -589,7 +1079,29 @@ func (s *Store) PreviewPruneAttendanceArchive(beforeDate, deviceID string) (mode
 		}
 	}
 	prev.RemainCount = prev.TotalBefore - prev.MatchCount
-	return prev, nil
+	return prev
+}
+
+// PreviewPruneAttendanceArchive computes how many local archived records fall strictly before beforeDate (YYYY-MM-DD).
+func (s *Store) PreviewPruneAttendanceArchive(beforeDate, deviceID string) (models.PruneArchivePreview, error) {
+	if len(beforeDate) != 10 {
+		return models.PruneArchivePreview{}, fmt.Errorf("请选择有效的截止日期 (YYYY-MM-DD)")
+	}
+	cutoffTS := beforeDate + " 00:00:00"
+
+	path := s.archiveLogsPath()
+	s.mu.RLock()
+	stamp, ok := statFileStamp(path)
+	if s.archiveLoaded && ok && stamp == s.archiveStamp {
+		prev := computePrunePreview(s.archiveCache, beforeDate, cutoffTS, deviceID)
+		s.mu.RUnlock()
+		return prev, nil
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return computePrunePreview(s.loadArchiveLocked(), beforeDate, cutoffTS, deviceID), nil
 }
 
 // PruneAttendanceArchive removes records strictly before beforeDate (YYYY-MM-DD) from the local archive ONLY.
@@ -603,8 +1115,7 @@ func (s *Store) PruneAttendanceArchive(beforeDate, deviceID string) (models.Prun
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var cur attendanceArchiveFile
-	_ = readJSON(s.archiveLogsPath(), &cur)
+	cur := s.loadArchiveLocked()
 
 	removed := make([]models.AttendanceRecord, 0)
 	kept := make([]models.AttendanceRecord, 0, len(cur.Records))
@@ -644,9 +1155,10 @@ func (s *Store) PruneAttendanceArchive(beforeDate, deviceID string) (models.Prun
 
 	cur.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 	cur.Records = kept
-	if err := writeJSONAtomic(s.archiveLogsPath(), cur); err != nil {
+	if err := writeJSONCompactAtomic(s.archiveLogsPath(), cur); err != nil {
 		return resp, fmt.Errorf("写入清理后的本地累计库失败: %w", err)
 	}
+	s.saveArchiveCacheLocked(cur, isArchiveSortedDesc(kept))
 
 	// Keep cached last_logs.json consistent so pruned records don't reappear on reload
 	var last models.PullLogsResponse
@@ -660,7 +1172,15 @@ func (s *Store) PruneAttendanceArchive(beforeDate, deviceID string) (models.Prun
 		last.Records = filtered
 		last.Total = len(filtered)
 		last.ArchiveTotal = len(kept)
-		_ = writeJSONAtomic(s.logsPath(), last)
+		if err := writeJSONCompactAtomic(s.logsPath(), last); err == nil {
+			if stamp, ok := statFileStamp(s.logsPath()); ok {
+				s.lastLogsCache = last
+				s.lastLogsStamp = stamp
+				s.lastLogsLoaded = true
+			} else {
+				s.lastLogsLoaded = false
+			}
+		}
 	}
 
 	return resp, nil
@@ -670,12 +1190,37 @@ func (s *Store) PruneAttendanceArchive(beforeDate, deviceID string) (models.Prun
 
 const maxOperationLogs = 500
 
+func cloneOpLogsSlice(src []models.OperationLog) []models.OperationLog {
+	if src == nil {
+		return []models.OperationLog{}
+	}
+	out := make([]models.OperationLog, len(src))
+	copy(out, src)
+	return out
+}
+
+func (s *Store) loadOpLogsLocked() []models.OperationLog {
+	path := s.opLogsPath()
+	stamp, ok := statFileStamp(path)
+	if s.opLogsLoaded && ok && stamp == s.opLogsStamp {
+		return s.opLogsCache
+	}
+	var logs []models.OperationLog
+	if err := readJSON(path, &logs); err == nil && ok {
+		s.opLogsCache = logs
+		s.opLogsStamp = stamp
+		s.opLogsLoaded = true
+		return logs
+	}
+	return logs
+}
+
 func (s *Store) AppendOperationLog(entry models.OperationLog) error {
+	path := s.opLogsPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var logs []models.OperationLog
-	_ = readJSON(s.opLogsPath(), &logs)
+	logs := s.loadOpLogsLocked()
 
 	if entry.ID == "" {
 		entry.ID = fmt.Sprintf("%d", time.Now().UnixNano())
@@ -691,57 +1236,124 @@ func (s *Store) AppendOperationLog(entry models.OperationLog) error {
 	if len(next) > maxOperationLogs {
 		next = next[:maxOperationLogs]
 	}
-	return writeJSONAtomic(s.opLogsPath(), next)
+	if err := writeJSONCompactAtomic(path, next); err != nil {
+		return err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.opLogsCache = next
+		s.opLogsStamp = stamp
+		s.opLogsLoaded = true
+	} else {
+		s.opLogsLoaded = false
+	}
+	return nil
 }
 
 func (s *Store) LoadOperationLogs() []models.OperationLog {
+	path := s.opLogsPath()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	var logs []models.OperationLog
-	_ = readJSON(s.opLogsPath(), &logs)
-	if logs == nil {
-		return []models.OperationLog{}
+	stamp, ok := statFileStamp(path)
+	if s.opLogsLoaded && ok && stamp == s.opLogsStamp {
+		out := cloneOpLogsSlice(s.opLogsCache)
+		s.mu.RUnlock()
+		return out
 	}
-	return logs
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneOpLogsSlice(s.loadOpLogsLocked())
 }
 
 func (s *Store) ClearOperationLogs() error {
+	path := s.opLogsPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return writeJSONAtomic(s.opLogsPath(), []models.OperationLog{})
+	empty := []models.OperationLog{}
+	if err := writeJSONCompactAtomic(path, empty); err != nil {
+		return err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.opLogsCache = empty
+		s.opLogsStamp = stamp
+		s.opLogsLoaded = true
+	} else {
+		s.opLogsLoaded = false
+	}
+	return nil
 }
 
 // ==================== Local HR User Profiles (Department & Status) ====================
 
-func (s *Store) LoadProfiles() map[string]models.UserProfile {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func cloneProfilesMap(src map[string]models.UserProfile) map[string]models.UserProfile {
+	out := make(map[string]models.UserProfile, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
 
+func (s *Store) loadProfilesLocked() map[string]models.UserProfile {
+	path := s.profilesPath()
+	stamp, ok := statFileStamp(path)
+	if s.profilesLoaded && ok && stamp == s.profilesStamp {
+		return s.profilesCache
+	}
 	m := map[string]models.UserProfile{}
-	_ = readJSON(s.profilesPath(), &m)
+	if err := readJSON(path, &m); err == nil && ok {
+		s.profilesCache = m
+		s.profilesStamp = stamp
+		s.profilesLoaded = true
+		return m
+	}
 	return m
+}
+
+func (s *Store) LoadProfiles() map[string]models.UserProfile {
+	path := s.profilesPath()
+	s.mu.RLock()
+	stamp, ok := statFileStamp(path)
+	if s.profilesLoaded && ok && stamp == s.profilesStamp {
+		out := cloneProfilesMap(s.profilesCache)
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneProfilesMap(s.loadProfilesLocked())
 }
 
 func (s *Store) SaveProfile(p models.UserProfile) error {
 	if p.PIN == "" {
 		return nil
 	}
+	path := s.profilesPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	m := map[string]models.UserProfile{}
-	_ = readJSON(s.profilesPath(), &m)
+	m := cloneProfilesMap(s.loadProfilesLocked())
 	m[p.PIN] = p
-	return writeJSONAtomic(s.profilesPath(), m)
+	if err := writeJSONCompactAtomic(path, m); err != nil {
+		return err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.profilesCache = m
+		s.profilesStamp = stamp
+		s.profilesLoaded = true
+	} else {
+		s.profilesLoaded = false
+	}
+	return nil
 }
 
 func (s *Store) MergeProfiles(items []models.UserProfile) (int, error) {
+	path := s.profilesPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	m := map[string]models.UserProfile{}
-	_ = readJSON(s.profilesPath(), &m)
+	m := cloneProfilesMap(s.loadProfilesLocked())
 	count := 0
 	for _, it := range items {
 		if it.PIN == "" {
@@ -761,8 +1373,15 @@ func (s *Store) MergeProfiles(items []models.UserProfile) (int, error) {
 		m[it.PIN] = cur
 		count++
 	}
-	if err := writeJSONAtomic(s.profilesPath(), m); err != nil {
+	if err := writeJSONCompactAtomic(path, m); err != nil {
 		return count, err
+	}
+	if stamp, ok := statFileStamp(path); ok {
+		s.profilesCache = m
+		s.profilesStamp = stamp
+		s.profilesLoaded = true
+	} else {
+		s.profilesLoaded = false
 	}
 	// Propagate imported HR metadata into existing master_users.json records
 	if mf, ok := s.loadMasterUsersLocked(); ok && len(mf.Users) > 0 {
@@ -786,7 +1405,11 @@ func (s *Store) MergeProfiles(items []models.UserProfile) (int, error) {
 		}
 		if changed {
 			mf.UpdatedAt = now
-			_ = writeJSONDurable(s.MasterUsersPath(), mf)
+			if err := writeJSONDurable(s.MasterUsersPath(), mf); err == nil {
+				s.saveMasterCacheLocked(mf)
+			} else {
+				s.masterLoaded = false
+			}
 		}
 	}
 	return count, nil
@@ -800,13 +1423,55 @@ type masterUsersFile struct {
 	Users     map[string]models.MasterUser `json:"users"`
 }
 
+func cloneMasterUsersMap(src map[string]models.MasterUser) map[string]models.MasterUser {
+	out := make(map[string]models.MasterUser, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) saveMasterCacheLocked(mf masterUsersFile) {
+	if stamp, ok := statFileStamp(s.MasterUsersPath()); ok {
+		mfCopy := masterUsersFile{
+			Version:   mf.Version,
+			UpdatedAt: mf.UpdatedAt,
+			Users:     cloneMasterUsersMap(mf.Users),
+		}
+		s.masterCache = mfCopy
+		s.masterStamp = stamp
+		s.masterLoaded = true
+	} else {
+		s.masterLoaded = false
+	}
+}
+
 func (s *Store) loadMasterUsersLocked() (masterUsersFile, bool) {
+	path := s.MasterUsersPath()
+	stamp, ok := statFileStamp(path)
+	if s.masterLoaded && ok && stamp == s.masterStamp {
+		return masterUsersFile{
+			Version:   s.masterCache.Version,
+			UpdatedAt: s.masterCache.UpdatedAt,
+			Users:     cloneMasterUsersMap(s.masterCache.Users),
+		}, true
+	}
 	var f masterUsersFile
-	if err := readJSON(s.MasterUsersPath(), &f); err == nil && f.Users != nil {
+	if err := readJSON(path, &f); err == nil && f.Users != nil {
+		if ok {
+			s.masterCache = masterUsersFile{
+				Version:   f.Version,
+				UpdatedAt: f.UpdatedAt,
+				Users:     cloneMasterUsersMap(f.Users),
+			}
+			s.masterStamp = stamp
+			s.masterLoaded = true
+		}
 		return f, true
 	}
 	// Automatic fallback to rolling .bak if primary file is missing or corrupted
-	if err := readJSON(s.MasterUsersPath()+".bak", &f); err == nil && f.Users != nil {
+	if err := readJSON(path+".bak", &f); err == nil && f.Users != nil {
+		s.masterLoaded = false
 		return f, true
 	}
 	return masterUsersFile{
@@ -817,15 +1482,21 @@ func (s *Store) loadMasterUsersLocked() (masterUsersFile, bool) {
 
 // LoadMasterUsers returns the authoritative local master user map and its last update timestamp.
 func (s *Store) LoadMasterUsers() (map[string]models.MasterUser, string) {
+	path := s.MasterUsersPath()
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	f, _ := s.loadMasterUsersLocked()
-	out := make(map[string]models.MasterUser, len(f.Users))
-	for k, v := range f.Users {
-		out[k] = v
+	stamp, ok := statFileStamp(path)
+	if s.masterLoaded && ok && stamp == s.masterStamp {
+		out := cloneMasterUsersMap(s.masterCache.Users)
+		upd := s.masterCache.UpdatedAt
+		s.mu.RUnlock()
+		return out, upd
 	}
-	return out, f.UpdatedAt
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f, _ := s.loadMasterUsersLocked()
+	return cloneMasterUsersMap(f.Users), f.UpdatedAt
 }
 
 // SaveMasterUser atomically upserts a single user in master_users.json (fsync + rolling .bak).
@@ -848,17 +1519,25 @@ func (s *Store) SaveMasterUser(u models.MasterUser) error {
 	if err := writeJSONDurable(s.MasterUsersPath(), f); err != nil {
 		return err
 	}
+	s.saveMasterCacheLocked(f)
 	// Keep legacy user_profiles.json synchronized for department/status compatibility
 	if u.Department != "" || u.WorkStatus != "" || u.Note != "" {
-		pm := map[string]models.UserProfile{}
-		_ = readJSON(s.profilesPath(), &pm)
+		pm := cloneProfilesMap(s.loadProfilesLocked())
 		pm[u.PIN] = models.UserProfile{
 			PIN:        u.PIN,
 			Department: u.Department,
 			WorkStatus: u.WorkStatus,
 			Note:       u.Note,
 		}
-		_ = writeJSONAtomic(s.profilesPath(), pm)
+		if err := writeJSONCompactAtomic(s.profilesPath(), pm); err == nil {
+			if stamp, ok := statFileStamp(s.profilesPath()); ok {
+				s.profilesCache = pm
+				s.profilesStamp = stamp
+				s.profilesLoaded = true
+			} else {
+				s.profilesLoaded = false
+			}
+		}
 	}
 	return nil
 }
@@ -888,7 +1567,11 @@ func (s *Store) SaveMasterUsersMap(users map[string]models.MasterUser) error {
 		UpdatedAt: now,
 		Users:     clean,
 	}
-	return writeJSONDurable(s.MasterUsersPath(), f)
+	if err := writeJSONDurable(s.MasterUsersPath(), f); err != nil {
+		return err
+	}
+	s.saveMasterCacheLocked(f)
+	return nil
 }
 
 // DeleteMasterUser removes a user from master_users.json after saving a timestamped backup.
@@ -913,13 +1596,14 @@ func (s *Store) DeleteMasterUser(pin string) (string, error) {
 	if err := writeJSONDurable(s.MasterUsersPath(), f); err != nil {
 		return backupPath, err
 	}
+	s.saveMasterCacheLocked(f)
 	return backupPath, nil
 }
 
 // ExportMasterUsersBackup exports master_users.json cleanly to a user-selected path.
 func (s *Store) ExportMasterUsersBackup(destPath string) (int, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	f, _ := s.loadMasterUsersLocked()
 	if err := writeJSONAtomic(destPath, f); err != nil {
@@ -954,5 +1638,6 @@ func (s *Store) ImportMasterUsersBackup(srcPath string) (int, string, error) {
 	if err := writeJSONDurable(s.MasterUsersPath(), incoming); err != nil {
 		return 0, preBackup, err
 	}
+	s.saveMasterCacheLocked(incoming)
 	return len(incoming.Users), preBackup, nil
 }

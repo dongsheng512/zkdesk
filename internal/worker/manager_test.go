@@ -254,3 +254,31 @@ func TestManagerIdleTimeoutTriggersReset(t *testing.T) {
 		t.Fatalf("expected 1 OnReset call on idle timeout, got %d", resetCount.Load())
 	}
 }
+
+func TestManagerShutdownCompletesQuickly(t *testing.T) {
+	m := newTestManager(t)
+
+	var resetCount atomic.Int32
+	m.SetOnReset(func() {
+		resetCount.Add(1)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Call(ctx, "echo", map[string]any{"a": 1}, nil); err != nil {
+		t.Fatalf("initial call failed: %v", err)
+	}
+
+	start := time.Now()
+	m.Shutdown()
+	elapsed := time.Since(start)
+	// Responsive worker exits right away (~10ms normally; allow up to 250ms for -race TSan teardown + 120ms grace ceiling).
+	if elapsed >= 250*time.Millisecond {
+		t.Fatalf("expected fast Shutdown (<250ms), took %v", elapsed)
+	}
+	// Idempotent second call should also be instantaneous.
+	m.Shutdown()
+	if got := resetCount.Load(); got != 0 {
+		t.Fatalf("expected 0 OnReset notifications on clean Shutdown, got %d", got)
+	}
+}

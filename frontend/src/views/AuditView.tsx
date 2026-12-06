@@ -252,6 +252,7 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
 
       <ModalDialog
         open={confirmClear}
+        tone="danger"
         title="确认清空操作日志"
         onClose={() => setConfirmClear(false)}
         width={420}
@@ -266,8 +267,8 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
           </>
         }
       >
-        <p style={{ margin: 0 }}>
-          仅清空界面展示的操作日志记录，不会删除 `backups/` 目录下已保存的自动备份文件。
+        <p style={{ margin: 0, lineHeight: 1.55 }}>
+          仅清空界面展示的操作日志记录，不会删除 <code className="inline-code">backups/</code> 目录下已保存的自动备份文件。
         </p>
       </ModalDialog>
     </>

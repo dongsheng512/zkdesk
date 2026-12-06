@@ -7,7 +7,14 @@ import {
 
 export type PerspectiveKey = 'local' | 'diff' | 'device';
 export type DrawerTabKey = 'profile' | 'devices';
-export type DeviceMemoryAction = 'push' | 'pull' | 'delete';
+import type { DeviceMemoryAction } from '../../utils/deviceSelection';
+export {
+  isSameIdSet,
+  loadLastDevices,
+  saveLastDevices,
+  shortDeviceName,
+} from '../../utils/deviceSelection';
+export type { DeviceMemoryAction };
 
 export type PendingDrawerLeave =
   | { type: 'close' }
@@ -83,45 +90,8 @@ export interface ClearBioConfirmState {
   device: DeviceConfig;
 }
 
-export function shortDeviceName(name: string): string {
-  return name.replace(/\s*\([^)]*\)\s*$/, '').trim() || name;
-}
-
 export function privilegeLabel(priv: number): string {
   if (priv === 14) return '管理员';
   if (priv === 2) return '登记员';
   return '普通员工';
-}
-
-const STORAGE_PREFIX = 'zkdesk:last_devices:';
-
-export function loadLastDevices(action: DeviceMemoryAction): string[] {
-  try {
-    const raw = window.localStorage.getItem(`${STORAGE_PREFIX}${action}`);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((id): id is string => typeof id === 'string' && id.length > 0);
-  } catch {
-    return [];
-  }
-}
-
-export function saveLastDevices(action: DeviceMemoryAction, deviceIds: string[]): void {
-  if (deviceIds.length === 0) return;
-  try {
-    const unique = Array.from(new Set(deviceIds.filter((id) => typeof id === 'string' && id.length > 0)));
-    if (unique.length > 0) {
-      window.localStorage.setItem(`${STORAGE_PREFIX}${action}`, JSON.stringify(unique));
-    }
-  } catch {
-    // ignore storage quota/availability errors
-  }
-}
-
-export function isSameIdSet(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  const setA = new Set(a);
-  if (setA.size !== b.length) return false;
-  return b.every((id) => setA.has(id));
 }

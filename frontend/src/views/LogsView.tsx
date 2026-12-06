@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -29,7 +29,9 @@ import {
   PullLogsResponse,
 } from '../../bindings/zk_mac/internal/models';
 import * as ZK from '../../bindings/zk_mac/internal/service/zkservice';
+import { DeviceSelectorList } from '../components/DeviceSelectorList';
 import { ModalDialog } from '../components/ModalDialog';
+import { loadLastDevices, saveLastDevices } from '../utils/deviceSelection';
 
 interface LogsViewProps {
   devices: DeviceConfig[];
@@ -140,6 +142,8 @@ export function LogsView({
     () => enabledDevices.filter((d) => statuses[d.id]?.connected).map((d) => d.id),
     [enabledDevices, statuses]
   );
+  const connectedSet = useMemo(() => new Set(connectedDeviceIds), [connectedDeviceIds]);
+  const [memoryVersion, setMemoryVersion] = useState(0);
 
   // Local archive query criteria (completely decoupled from hardware connection state)
   const [filterDeviceId, setFilterDeviceId] = useState<string>(''); // '' = all devices (incl. imported ABT sensors)
@@ -155,9 +159,37 @@ export function LogsView({
   // Default view: daily summary (persisted via localStorage)
   const [viewMode, setViewMode] = useState<'summary' | 'raw'>(readStoredLogsViewMode);
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [filterDept, setFilterDept] = useState('');
   const [filterVerify, setFilterVerify] = useState('');
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
+
+  const VIRTUAL_ROW_HEIGHT = 38;
+  const VIRTUAL_OVERSCAN = 12;
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [tableScrollTop, setTableScrollTop] = useState(0);
+  const [tableViewportHeight, setTableViewportHeight] = useState(520);
+
+  const handleTableScroll = useCallback(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (tableScrollRef.current) {
+        setTableScrollTop(tableScrollRef.current.scrollTop);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   const changeViewMode = (next: 'summary' | 'raw') => {
     setViewMode(next);
@@ -183,6 +215,11 @@ export function LogsView({
   const [prunePreview, setPrunePreview] = useState<PruneArchivePreview | null>(null);
   const [pruning, setPruning] = useState(false);
   const [detailRow, setDetailRow] = useState<DailySummaryRow | null>(null);
+
+  const reusableLogsPullIds = useMemo(
+    () => loadLastDevices('logs_pull').filter((id) => connectedSet.has(id)),
+    [connectedSet, memoryVersion, pullModal !== null]
+  );
 
   const loadArchiveOverview = useCallback(async () => {
     setLoadingOverview(true);
@@ -334,6 +371,8 @@ export function LogsView({
       return;
     }
 
+    saveLastDevices('logs_pull', targets);
+    setMemoryVersion((v) => v + 1);
     const req = {
       deviceIds: targets,
       startDate: pullModal.startDate,
@@ -403,7 +442,7 @@ export function LogsView({
 
   // ==================== Secondary Filtering & WYSIWYG Query Export ====================
   const filteredRaw = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     return (logsData.records || []).filter((r) => {
       if (filterDept && r.department !== filterDept) return false;
       if (filterVerify && r.verifyLabel !== filterVerify) return false;
@@ -417,10 +456,10 @@ export function LogsView({
       }
       return true;
     });
-  }, [logsData.records, query, filterDept, filterVerify]);
+  }, [logsData.records, deferredQuery, filterDept, filterVerify]);
 
   const filteredSummary = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     return (logsData.dailySummary || []).filter((row) => {
       if (onlyAbnormal && !row.abnormal) return false;
       if (filterDept && row.department !== filterDept) return false;
@@ -434,7 +473,52 @@ export function LogsView({
       }
       return true;
     });
-  }, [logsData.dailySummary, query, filterDept, onlyAbnormal]);
+  }, [logsData.dailySummary, deferredQuery, filterDept, onlyAbnormal]);
+
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      if (el.clientHeight > 0) setTableViewportHeight(el.clientHeight);
+    };
+    updateHeight();
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(updateHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [viewMode, filteredSummary.length === 0, filteredRaw.length === 0]);
+
+  useEffect(() => {
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0;
+    }
+    setTableScrollTop(0);
+  }, [viewMode, startDate, endDate, filterDeviceId, deferredQuery, filterDept, filterVerify, onlyAbnormal]);
+
+  const summarySliceRange = useMemo(() => {
+    const total = filteredSummary.length;
+    const start = Math.max(0, Math.floor(tableScrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const end = Math.min(total, Math.ceil((tableScrollTop + tableViewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
+    return {
+      start,
+      end,
+      topPad: start * VIRTUAL_ROW_HEIGHT,
+      bottomPad: Math.max(0, (total - end) * VIRTUAL_ROW_HEIGHT),
+    };
+  }, [filteredSummary.length, tableScrollTop, tableViewportHeight]);
+
+  const rawSliceRange = useMemo(() => {
+    const total = filteredRaw.length;
+    const start = Math.max(0, Math.floor(tableScrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const end = Math.min(total, Math.ceil((tableScrollTop + tableViewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
+    return {
+      start,
+      end,
+      topPad: start * VIRTUAL_ROW_HEIGHT,
+      bottomPad: Math.max(0, (total - end) * VIRTUAL_ROW_HEIGHT),
+    };
+  }, [filteredRaw.length, tableScrollTop, tableViewportHeight]);
 
   const abnormalCount = useMemo(
     () => (logsData.dailySummary || []).filter((r) => r.abnormal).length,
@@ -959,8 +1043,15 @@ export function LogsView({
               </div>
             </div>
           ) : (
-            <div tabIndex={0} role="region" aria-label="每日首末打卡汇总表" className="table-wrapper">
-              <table className="data-table">
+            <div
+              ref={tableScrollRef}
+              onScroll={handleTableScroll}
+              tabIndex={0}
+              role="region"
+              aria-label="每日首末打卡汇总表"
+              className="table-wrapper"
+            >
+              <table className="data-table logs-virtual-table">
                 <thead>
                   <tr>
                     <th className="cell-nowrap" style={{ width: 106, minWidth: 102 }}>日期</th>
@@ -976,7 +1067,12 @@ export function LogsView({
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredSummary.slice(0, 2000).map((row) => {
+                  {summarySliceRange.topPad > 0 && (
+                    <tr className="logs-virtual-spacer" aria-hidden="true">
+                      <td colSpan={showDeptColumn ? 10 : 9} style={{ height: summarySliceRange.topPad }} />
+                    </tr>
+                  )}
+                  {filteredSummary.slice(summarySliceRange.start, summarySliceRange.end).map((row) => {
                     const times = row.allTimes || [];
                     const previewTimes = times.slice(0, 3).join(' · ');
                     const extraCount = times.length > 3 ? times.length - 3 : 0;
@@ -1037,13 +1133,13 @@ export function LogsView({
                       </tr>
                     );
                   })}
+                  {summarySliceRange.bottomPad > 0 && (
+                    <tr className="logs-virtual-spacer" aria-hidden="true">
+                      <td colSpan={showDeptColumn ? 10 : 9} style={{ height: summarySliceRange.bottomPad }} />
+                    </tr>
+                  )}
                 </tbody>
               </table>
-              {filteredSummary.length > 2000 && (
-                <div style={{ padding: 10, textAlign: 'center', color: 'var(--text-muted)', fontSize: 12 }}>
-                  界面仅预览前 2000 条日汇总（导出 Excel / 每日汇总 CSV 会包含全部 {filteredSummary.length} 条）
-                </div>
-              )}
             </div>
           )
         ) : filteredRaw.length === 0 ? (
@@ -1056,8 +1152,15 @@ export function LogsView({
             </div>
           </div>
         ) : (
-          <div tabIndex={0} role="region" aria-label="考勤流水列表" className="table-wrapper">
-            <table className="data-table">
+          <div
+            ref={tableScrollRef}
+            onScroll={handleTableScroll}
+            tabIndex={0}
+            role="region"
+            aria-label="考勤流水列表"
+            className="table-wrapper"
+          >
+            <table className="data-table logs-virtual-table">
               <thead>
                 <tr>
                   <th className="cell-nowrap" style={{ width: 82 }}>工号</th>
@@ -1070,8 +1173,13 @@ export function LogsView({
                 </tr>
               </thead>
               <tbody>
-                {filteredRaw.slice(0, 2000).map((r, idx) => (
-                  <tr key={`${r.deviceId}-${r.pin}-${r.timestamp}-${idx}`}>
+                {rawSliceRange.topPad > 0 && (
+                  <tr className="logs-virtual-spacer" aria-hidden="true">
+                    <td colSpan={showDeptColumn ? 7 : 6} style={{ height: rawSliceRange.topPad }} />
+                  </tr>
+                )}
+                {filteredRaw.slice(rawSliceRange.start, rawSliceRange.end).map((r, idx) => (
+                  <tr key={`${r.deviceId}-${r.pin}-${r.timestamp}-${rawSliceRange.start + idx}`}>
                     <td className="mono cell-nowrap">{r.pin}</td>
                     <td className="cell-nowrap">{r.name || <span style={{ color: 'var(--text-muted)' }}>-</span>}</td>
                     {showDeptColumn && (
@@ -1087,13 +1195,13 @@ export function LogsView({
                     <td className="cell-nowrap">{r.inOutLabel}</td>
                   </tr>
                 ))}
+                {rawSliceRange.bottomPad > 0 && (
+                  <tr className="logs-virtual-spacer" aria-hidden="true">
+                    <td colSpan={showDeptColumn ? 7 : 6} style={{ height: rawSliceRange.bottomPad }} />
+                  </tr>
+                )}
               </tbody>
             </table>
-            {filteredRaw.length > 2000 && (
-              <div style={{ padding: 10, textAlign: 'center', color: 'var(--text-muted)', fontSize: 12 }}>
-                界面仅预览前 2000 条（导出 Excel / .ABT / CSV / TXT 会包含全部 {filteredRaw.length} 条）
-              </div>
-            )}
           </div>
         )}
       </div>
@@ -1102,108 +1210,44 @@ export function LogsView({
       <ModalDialog
         open={Boolean(pullModal)}
         title="从考勤机增量拉取考勤"
+        subtitle="只读拉取并自动去重合并到本地累计库，不清空考勤机数据"
         onClose={() => setPullModal(null)}
-        lightDismiss
+        preventClose={busy}
         width={540}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setPullModal(null)}>
+            <button type="button" className="btn" disabled={busy} onClick={() => setPullModal(null)}>
               取消
             </button>
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || !pullModal || pullModal.deviceIds.length === 0 || pullModalInvalidDate}
+              disabled={
+                busy ||
+                !pullModal ||
+                pullModal.deviceIds.filter((id) => connectedSet.has(id)).length === 0 ||
+                pullModalInvalidDate
+              }
               onClick={() => void handleConfirmPull()}
             >
               <RefreshCw size={13} />
-              开始拉取并合并入库 ({pullModal?.deviceIds.length || 0} 台)
+              开始拉取并合并入库 ({pullModal ? pullModal.deviceIds.filter((id) => connectedSet.has(id)).length : 0} 台)
             </button>
           </>
         }
       >
         {pullModal && (
           <>
-            <div
-              style={{
-                fontSize: 12.5,
-                color: 'var(--text-secondary)',
-                background: 'var(--success-soft)',
-                padding: '8px 10px',
-                borderRadius: 8,
-              }}
-            >
-              <strong>只读拉取并自动去重合并</strong>：新记录会增量合并到本地累计库，不清空机器数据，也不会改变你当前页面的查询筛选范围。
-            </div>
-
-            <div className="field">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <label>
-                  选择拉取的考勤机（已选 {pullModal.deviceIds.length} / {connectedDeviceIds.length} 台已连接）
-                </label>
-                {connectedDeviceIds.length > 0 && (
-                  <div style={{ display: 'inline-flex', gap: 4 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ height: 22, padding: '0 8px', fontSize: 11.5 }}
-                      disabled={pullModal.deviceIds.length === connectedDeviceIds.length}
-                      onClick={() =>
-                        setPullModal({ ...pullModal, deviceIds: [...connectedDeviceIds] })
-                      }
-                    >
-                      全选已连接
-                    </button>
-                    {pullModal.deviceIds.length > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        style={{ height: 22, padding: '0 8px', fontSize: 11.5 }}
-                        onClick={() => setPullModal({ ...pullModal, deviceIds: [] })}
-                      >
-                        清空
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="modal-device-list">
-                {enabledDevices.map((d) => {
-                  const conn = !!statuses[d.id]?.connected;
-                  const checked = pullModal.deviceIds.includes(d.id);
-                  return (
-                    <label key={d.id} className={`modal-device-row ${!conn ? 'disabled' : ''}`}>
-                      <input
-                        type="checkbox"
-                        disabled={!conn}
-                        checked={checked}
-                        onChange={() =>
-                          setPullModal({
-                            ...pullModal,
-                            deviceIds: checked
-                              ? pullModal.deviceIds.filter((id) => id !== d.id)
-                              : [...pullModal.deviceIds, d.id],
-                          })
-                        }
-                      />
-                      <span className={`dev-dot ${conn ? 'connected' : ''}`} />
-                      <span style={{ fontWeight: 550 }}>{shortDeviceName(d.name)}</span>
-                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {d.ip}
-                      </span>
-                      <span style={{ marginLeft: 'auto' }}>
-                        {conn ? (
-                          <span className="badge badge-ok">已连接</span>
-                        ) : (
-                          <span className="badge badge-neutral">未连接</span>
-                        )}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
+            <DeviceSelectorList
+              label="选择拉取的考勤机"
+              devices={enabledDevices}
+              statuses={statuses}
+              selectedIds={pullModal.deviceIds}
+              onChange={(ids) => setPullModal({ ...pullModal, deviceIds: ids })}
+              reusableIds={reusableLogsPullIds}
+              reusableTitle={`一键勾选上次拉取考勤使用的 ${reusableLogsPullIds.length} 台已连接考勤机`}
+              disabled={busy}
+            />
 
             <div className="field">
               <label>拉取日期范围</label>
@@ -1262,6 +1306,7 @@ export function LogsView({
       <ModalDialog
         open={archiveModalOpen}
         title="本地累计考勤库概览"
+        subtitle="仅统计电脑本地归档记录，点击「仅查此机」可快速筛选"
         onClose={() => setArchiveModalOpen(false)}
         lightDismiss
         width={680}
@@ -1380,12 +1425,19 @@ export function LogsView({
       {/* 清理本地考勤累计库弹窗（仅清理电脑本地数据，不动考勤机） */}
       <ModalDialog
         open={Boolean(pruneModal)}
+        tone="danger"
+        preventClose={pruning}
         title="清理本地考勤累计库"
+        subtitle={
+          <>
+            仅清理电脑本地数据，执行前自动备份到 <code className="inline-code">backups/</code>，绝不改动考勤机
+          </>
+        }
         onClose={() => setPruneModal(null)}
         width={540}
         footer={
           <>
-            <button type="button" className="btn" onClick={() => setPruneModal(null)}>
+            <button type="button" className="btn" autoFocus disabled={pruning} onClick={() => setPruneModal(null)}>
               取消
             </button>
             <button
@@ -1406,18 +1458,6 @@ export function LogsView({
       >
         {pruneModal && (
           <>
-            <div
-              style={{
-                fontSize: 12.5,
-                color: 'var(--text-secondary)',
-                background: 'var(--success-soft)',
-                padding: '8px 10px',
-                borderRadius: 8,
-              }}
-            >
-              <strong>仅清理电脑本地数据</strong>：绝不修改或删除任何考勤机内的记录；执行前自动将要清理的数据备份到{' '}
-              <code className="mono">backups/</code> 目录。
-            </div>
 
             <div className="field">
               <label>清理此日期之前的数据（不含所选当天）</label>
@@ -1511,8 +1551,11 @@ export function LogsView({
         open={Boolean(detailRow)}
         title={
           detailRow
-            ? `${detailRow.name || `工号 ${detailRow.pin}`} · ${detailRow.date} 打卡明细`
+            ? `${detailRow.name || `工号 ${detailRow.pin}`} · 打卡明细`
             : '当日打卡明细'
+        }
+        subtitle={
+          detailRow ? `${detailRow.date} · 共 ${detailRow.punchCount} 次打卡记录` : undefined
         }
         onClose={() => setDetailRow(null)}
         lightDismiss

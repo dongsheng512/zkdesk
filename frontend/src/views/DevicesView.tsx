@@ -903,8 +903,13 @@ export function DevicesView({
       <ModalDialog
         open={!!editing}
         title={editingIsNew ? '新增考勤机' : '编辑考勤机配置'}
+        subtitle={
+          editingIsNew
+            ? '保存后可在设备列表一键连接并同步数据'
+            : `设备 ID：${editing?.id || ''}`
+        }
         onClose={() => setEditing(null)}
-        lightDismiss
+        lightDismiss={false}
         footer={
           <>
             {editing && !editingIsNew && (
@@ -953,6 +958,7 @@ export function DevicesView({
                 id="dev-name"
                 className="input"
                 required
+                autoFocus={!editingIsNew}
                 value={editing.name}
                 onChange={(e) => setEditing({ ...editing, name: e.target.value })}
                 placeholder="如 考勤机 230 (xFace600)"
@@ -1024,6 +1030,7 @@ export function DevicesView({
 
       <ModalDialog
         open={!!confirmDelete}
+        tone="danger"
         title="确认移除设备配置"
         onClose={() => setConfirmDelete(null)}
         width={420}

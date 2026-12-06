@@ -82,7 +82,7 @@ func (s *ZKService) enrichDepartments(records []models.AttendanceRecord) []model
 
 func (s *ZKService) GetLastLogs() models.PullLogsResponse {
 	resp := s.store.LoadLastLogs()
-	_, archiveTotal, _ := s.store.QueryAttendanceArchive("", "", nil)
+	archiveTotal, _ := s.store.ArchiveCount()
 	resp.ArchiveTotal = archiveTotal
 	resp.Records = s.enrichDepartments(resp.Records)
 	resp.DailySummary = exporter.BuildDailySummary(resp.Records)
