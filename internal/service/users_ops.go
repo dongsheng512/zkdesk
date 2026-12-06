@@ -293,7 +293,7 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 	}
 
 	s.emitProgress("sync", fmt.Sprintf("正在从源设备 %s 读取 %d 名员工的完整数据...", srcDev.Name, len(req.PINs)), 1, len(req.TargetDeviceIDs)+1, false)
-	readCtx, cancelRead := context.WithTimeout(context.Background(), 120*time.Second)
+	readCtx, cancelRead := context.WithTimeout(context.Background(), longReadHardTimeout)
 	readParams := deviceParams(srcDev)
 	readParams["pins"] = req.PINs
 	readParams["include_fp"] = req.SyncFP
@@ -302,7 +302,7 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 	var bundleResp struct {
 		Bundles []map[string]any `json:"bundles"`
 	}
-	err = s.worker.CallWithProgress(readCtx, "read_user_bundle", readParams, &bundleResp, func(cur, total int, msg string) {
+	err = s.worker.CallWithIdleTimeout(readCtx, readBundleIdleTimeout, "read_user_bundle", readParams, &bundleResp, func(cur, total int, msg string) {
 		s.emitProgress("sync", fmt.Sprintf("[%s] %s", srcDev.Name, msg), cur, total, false)
 	})
 	cancelRead()
@@ -338,7 +338,7 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 		Results:        make([]models.SyncDeviceResult, 0, len(req.TargetDeviceIDs)),
 	}
 
-	for i, targetID := range req.TargetDeviceIDs {
+	for _, targetID := range req.TargetDeviceIDs {
 		if targetID == srcDev.ID {
 			continue
 		}
@@ -347,58 +347,19 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 			resp.Results = append(resp.Results, models.SyncDeviceResult{DeviceID: targetID, Success: false, Error: err.Error()})
 			continue
 		}
-		s.emitProgress("sync", fmt.Sprintf("正在同步 %d 人到 %s...", len(bundleResp.Bundles), tDev.Name), i+2, len(req.TargetDeviceIDs)+1, false)
+		s.emitProgress("sync", fmt.Sprintf("正在同步 %d 人到 %s...", len(bundleResp.Bundles), tDev.Name), 1, len(bundleResp.Bundles), false)
 
-		wCtx, cancelW := context.WithTimeout(context.Background(), 180*time.Second)
-		wParams := deviceParams(tDev)
-		wParams["bundles"] = bundleResp.Bundles
-		wParams["sync_info"] = req.SyncInfo
-		wParams["sync_fp"] = req.SyncFP
-		wParams["sync_face"] = req.SyncFace
-
-		var wResp struct {
-			Results []struct {
-				PIN      string   `json:"pin"`
-				InfoOK   bool     `json:"info_ok"`
-				FPSynced int      `json:"fp_synced"`
-				FaceOK   bool     `json:"face_ok"`
-				Errors   []string `json:"errors"`
-			} `json:"results"`
-		}
-		err = s.worker.CallWithProgress(wCtx, "write_user_bundle", wParams, &wResp, func(cur, total int, msg string) {
-			s.emitProgress("sync", fmt.Sprintf("[%s] %s", tDev.Name, msg), cur, total, false)
-		})
-		cancelW()
-		if err != nil {
-			resp.Results = append(resp.Results, models.SyncDeviceResult{
-				DeviceID:   tDev.ID,
-				DeviceName: tDev.Name,
-				Success:    false,
-				Error:      err.Error(),
-			})
-			continue
-		}
-
-		items := make([]models.SyncUserItemResult, 0, len(wResp.Results))
-		allOK := true
-		for _, it := range wResp.Results {
-			if len(it.Errors) > 0 {
-				allOK = false
-			}
-			items = append(items, models.SyncUserItemResult{
-				PIN:      it.PIN,
-				InfoOK:   it.InfoOK,
-				FPSynced: it.FPSynced,
-				FaceOK:   it.FaceOK,
-				Errors:   it.Errors,
-			})
-		}
-		resp.Results = append(resp.Results, models.SyncDeviceResult{
-			DeviceID:   tDev.ID,
-			DeviceName: tDev.Name,
-			Success:    allOK,
-			Items:      items,
-		})
+		devRes := s.writeBundlesChunked(
+			"sync",
+			tDev,
+			bundleResp.Bundles,
+			req.SyncInfo,
+			req.SyncFP,
+			req.SyncFace,
+			true,
+			true,
+		)
+		resp.Results = append(resp.Results, devRes)
 	}
 
 	allSyncOK := true

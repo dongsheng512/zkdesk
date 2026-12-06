@@ -210,6 +210,14 @@ export function OpenDataDirectory(): $CancellablePromise<void> {
 }
 
 /**
+ * OpenPathInFinder reveals an existing file inside DataDir using the OS file manager
+ * (`open -R` on macOS, `explorer /select,` on Windows).
+ */
+export function OpenPathInFinder(path: string): $CancellablePromise<void> {
+    return $Call.ByID(3269208408, path);
+}
+
+/**
  * PickLocalFolder opens a native macOS folder picker for batch face upload.
  */
 export function PickLocalFolder(): $CancellablePromise<string> {

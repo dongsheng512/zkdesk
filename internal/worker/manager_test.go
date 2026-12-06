@@ -48,6 +48,22 @@ func TestWorkerHelperProcess(t *testing.T) {
 		case "hang":
 			// Block until killed by Manager on ctx timeout.
 			time.Sleep(30 * time.Second)
+		case "slow_progress":
+			for i := 1; i <= 5; i++ {
+				time.Sleep(40 * time.Millisecond)
+				_ = enc.Encode(map[string]any{
+					"id":      req.ID,
+					"event":   "progress",
+					"current": i,
+					"total":   5,
+					"message": fmt.Sprintf("step %d", i),
+				})
+			}
+			_ = enc.Encode(map[string]any{
+				"id":   req.ID,
+				"ok":   true,
+				"data": map[string]any{"done": true},
+			})
 		case "crash":
 			os.Exit(2)
 		default:
@@ -183,5 +199,58 @@ func TestManagerShutdownDoesNotTriggerOnReset(t *testing.T) {
 	m.Shutdown()
 	if got := resetCount.Load(); got != 0 {
 		t.Fatalf("expected 0 OnReset notifications on clean Shutdown, got %d", got)
+	}
+}
+
+func TestManagerIdleTimeoutRenewedByProgress(t *testing.T) {
+	m := newTestManager(t)
+
+	var resetCount atomic.Int32
+	m.SetOnReset(func() {
+		resetCount.Add(1)
+	})
+
+	var progCount atomic.Int32
+	var out struct {
+		Done bool `json:"done"`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Total runtime is ~200ms (> 110ms idleTimeout), kept alive by 40ms progress ticks.
+	err := m.CallWithIdleTimeout(ctx, 110*time.Millisecond, "slow_progress", nil, &out, func(cur, total int, msg string) {
+		progCount.Add(1)
+	})
+	if err != nil {
+		t.Fatalf("expected slow_progress to stay alive via progress renewal, got error: %v", err)
+	}
+	if !out.Done {
+		t.Fatalf("expected out.Done=true")
+	}
+	if progCount.Load() != 5 {
+		t.Fatalf("expected 5 progress callbacks, got %d", progCount.Load())
+	}
+	if resetCount.Load() != 0 {
+		t.Fatalf("expected 0 OnReset calls, got %d", resetCount.Load())
+	}
+}
+
+func TestManagerIdleTimeoutTriggersReset(t *testing.T) {
+	m := newTestManager(t)
+
+	var resetCount atomic.Int32
+	m.SetOnReset(func() {
+		resetCount.Add(1)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	err := m.CallWithIdleTimeout(ctx, 80*time.Millisecond, "hang", nil, nil, nil)
+	if err == nil {
+		t.Fatalf("expected idle timeout error on hang, got nil")
+	}
+	if resetCount.Load() != 1 {
+		t.Fatalf("expected 1 OnReset call on idle timeout, got %d", resetCount.Load())
 	}
 }

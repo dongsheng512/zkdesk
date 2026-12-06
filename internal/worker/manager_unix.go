@@ -56,14 +56,20 @@ func locateWineBinary(runtimeDir string) string {
 }
 
 func (m *Manager) wineEnv() []string {
-	env := os.Environ()
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+12)
 	wineDir := filepath.Dir(m.wineBin)
 	hasPath := false
-	for i, kv := range env {
-		if strings.HasPrefix(kv, "PATH=") {
-			env[i] = "PATH=" + wineDir + ":/opt/homebrew/bin:/usr/local/bin:" + strings.TrimPrefix(kv, "PATH=")
-			hasPath = true
+	for _, kv := range rawEnv {
+		if strings.HasPrefix(kv, "LANG=") || strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_CTYPE=") {
+			continue
 		}
+		if strings.HasPrefix(kv, "PATH=") {
+			env = append(env, "PATH="+wineDir+":/opt/homebrew/bin:/usr/local/bin:"+strings.TrimPrefix(kv, "PATH="))
+			hasPath = true
+			continue
+		}
+		env = append(env, kv)
 	}
 	if !hasPath {
 		env = append(env, "PATH="+wineDir+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
@@ -77,6 +83,9 @@ func (m *Manager) wineEnv() []string {
 		"WINEDEBUG=-all",
 		"DISPLAY=",
 		"MVK_CONFIG_LOG_LEVEL=0",
+		"LANG=zh_CN.UTF-8",
+		"LC_ALL=zh_CN.UTF-8",
+		"LC_CTYPE=zh_CN.UTF-8",
 	)
 	return env
 }

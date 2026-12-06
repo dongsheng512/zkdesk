@@ -264,6 +264,13 @@ func (m *Manager) Call(ctx context.Context, action string, params map[string]any
 
 // CallWithProgress sends one JSON-RPC request and forwards any streamed progress lines.
 func (m *Manager) CallWithProgress(ctx context.Context, action string, params map[string]any, dst any, onProgress ProgressFunc) error {
+	return m.CallWithIdleTimeout(ctx, 0, action, params, dst, onProgress)
+}
+
+// CallWithIdleTimeout sends one JSON-RPC request and forwards streamed progress lines.
+// When idleTimeout > 0, each incoming progress event resets the inactivity deadline so
+// healthy long-running batches stay alive as long as progress keeps advancing.
+func (m *Manager) CallWithIdleTimeout(ctx context.Context, idleTimeout time.Duration, action string, params map[string]any, dst any, onProgress ProgressFunc) error {
 	var resetNotify func()
 	defer func() {
 		if resetNotify != nil {
@@ -302,6 +309,7 @@ func (m *Manager) CallWithProgress(ctx context.Context, action string, params ma
 	// data race or nil-pointer dereference in the reader goroutine.
 	scanner := m.scanner
 	ch := make(chan readResult, 1)
+	progCh := make(chan struct{}, 1)
 	go func() {
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
@@ -316,6 +324,12 @@ func (m *Manager) CallWithProgress(ctx context.Context, action string, params ma
 				continue
 			}
 			if resp.Event == "progress" {
+				if idleTimeout > 0 {
+					select {
+					case progCh <- struct{}{}:
+					default:
+					}
+				}
 				if onProgress != nil {
 					onProgress(resp.Current, resp.Total, resp.Message)
 				}
@@ -331,30 +345,56 @@ func (m *Manager) CallWithProgress(ctx context.Context, action string, params ma
 		ch <- readResult{err: errors.New("Worker 连接已断开")}
 	}()
 
-	select {
-	case <-ctx.Done():
-		if m.resetLocked() {
-			resetNotify = m.onReset
-		}
-		// Wait for reader goroutine to exit cleanly (m.stdout was closed by resetLocked).
-		<-ch
-		return fmt.Errorf("操作超时或已取消 (%s)", action)
-	case r := <-ch:
-		if r.err != nil {
+	var idleTimer *time.Timer
+	var idleC <-chan time.Time
+	if idleTimeout > 0 {
+		idleTimer = time.NewTimer(idleTimeout)
+		defer idleTimer.Stop()
+		idleC = idleTimer.C
+	}
+
+	for {
+		select {
+		case <-progCh:
+			if idleTimer != nil {
+				if !idleTimer.Stop() {
+					select {
+					case <-idleTimer.C:
+					default:
+					}
+				}
+				idleTimer.Reset(idleTimeout)
+			}
+		case <-idleC:
 			if m.resetLocked() {
 				resetNotify = m.onReset
 			}
-			return r.err
-		}
-		if !r.resp.OK {
-			return errors.New(r.resp.Error)
-		}
-		if dst != nil && len(r.resp.Data) > 0 {
-			if err := json.Unmarshal(r.resp.Data, dst); err != nil {
-				return fmt.Errorf("解析 Worker 响应失败: %w", err)
+			<-ch
+			return fmt.Errorf("操作无响应超时 (%s，已超过 %s 无新进度)", action, idleTimeout)
+		case <-ctx.Done():
+			if m.resetLocked() {
+				resetNotify = m.onReset
 			}
+			// Wait for reader goroutine to exit cleanly (m.stdout was closed by resetLocked).
+			<-ch
+			return fmt.Errorf("操作超时或已取消 (%s)", action)
+		case r := <-ch:
+			if r.err != nil {
+				if m.resetLocked() {
+					resetNotify = m.onReset
+				}
+				return r.err
+			}
+			if !r.resp.OK {
+				return errors.New(r.resp.Error)
+			}
+			if dst != nil && len(r.resp.Data) > 0 {
+				if err := json.Unmarshal(r.resp.Data, dst); err != nil {
+					return fmt.Errorf("解析 Worker 响应失败: %w", err)
+				}
+			}
+			return nil
 		}
-		return nil
 	}
 }
 

@@ -1,7 +1,12 @@
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
+  Calendar,
+  Camera,
   Clock,
   Cpu,
+  Fingerprint,
   FolderOpen,
   LayoutGrid,
   List,
@@ -12,7 +17,9 @@ import {
   Settings,
   Trash2,
   Unplug,
+  Users,
   WifiOff,
+  X,
 } from 'lucide-react';
 import {
   DeviceConfig,
@@ -27,10 +34,14 @@ interface DevicesViewProps {
   statuses: Record<string, DeviceStatus | undefined>;
   runtime: RuntimeHealth | null;
   busy: boolean;
+  topbarCenterEl: HTMLDivElement | null;
+  topbarActionsEl: HTMLDivElement | null;
   onDevicesChange: (list: DeviceConfig[]) => void;
   onStatusesChange: (map: Record<string, DeviceStatus | undefined>) => void;
   onRefreshRuntime: () => Promise<void>;
   onAuditChanged: () => void;
+  onOpenDeviceUsers: (deviceId: string) => void;
+  onOpenDeviceLogs: (deviceId: string) => void;
   onNotify: (type: 'info' | 'success' | 'error', text: string) => void;
   setBusy: (v: boolean) => void;
 }
@@ -66,15 +77,23 @@ function formatFirmwareBrief(fw?: string): string {
   return fw;
 }
 
+function formatDeviceAddr(ip: string, port?: number): string {
+  return port && port !== 4370 ? `${ip}:${port}` : ip;
+}
+
 export function DevicesView({
   devices,
   statuses,
   runtime,
   busy,
+  topbarCenterEl,
+  topbarActionsEl,
   onDevicesChange,
   onStatusesChange,
   onRefreshRuntime,
   onAuditChanged,
+  onOpenDeviceUsers,
+  onOpenDeviceLogs,
   onNotify,
   setBusy,
 }: DevicesViewProps) {
@@ -93,6 +112,7 @@ export function DevicesView({
   };
   const [statusFilter, setStatusFilter] = useState<'all' | 'connected' | 'disconnected'>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('list');
+  const [dismissedDriftKey, setDismissedDriftKey] = useState<string>('');
   const [pendingOp, setPendingOp] = useState<{
     deviceId: string;
     action: 'connect' | 'disconnect' | 'refresh' | 'syncTime';
@@ -103,6 +123,35 @@ export function DevicesView({
     [devices, statuses]
   );
   const disconnectedCount = devices.length - connectedCount;
+
+  const driftedDevices = useMemo(
+    () =>
+      devices.filter((d) => {
+        const st = statuses[d.id];
+        return Boolean(st?.connected && st.hasTimeDrift && formatDrift(st.timeDriftSec || 0).warn);
+      }),
+    [devices, statuses]
+  );
+
+  const driftedKey = useMemo(
+    () =>
+      driftedDevices
+        .map((d) => d.id)
+        .sort()
+        .join(','),
+    [driftedDevices]
+  );
+  const showDriftPill = driftedDevices.length > 0 && dismissedDriftKey !== driftedKey;
+  const driftedTooltip = useMemo(
+    () =>
+      driftedDevices
+        .map((d) => {
+          const drift = formatDrift(statuses[d.id]?.timeDriftSec || 0);
+          return `${d.name}（${drift.label}）`;
+        })
+        .join('、'),
+    [driftedDevices, statuses]
+  );
 
   const filteredDevices = useMemo(() => {
     return devices.filter((d) => {
@@ -151,6 +200,34 @@ export function DevicesView({
       onNotify('success', `已同步 ${okCnt} 台考勤机时间为本机当前时间`);
     } catch (err: any) {
       onNotify('error', `批量校时失败：${err?.message || err}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncDriftedTimes = async () => {
+    if (driftedDevices.length === 0) return;
+    setBusy(true);
+    try {
+      const nextStatuses = { ...statuses };
+      let okCnt = 0;
+      for (const dev of driftedDevices) {
+        try {
+          const st = await ZK.SyncDeviceTime(dev.id);
+          nextStatuses[dev.id] = st;
+          if (!st.error) okCnt++;
+        } catch {
+          // keep looping remaining devices
+        }
+      }
+      onStatusesChange(nextStatuses);
+      onAuditChanged();
+      onNotify(
+        okCnt === driftedDevices.length ? 'success' : 'info',
+        `已完成偏差校准：${okCnt} / ${driftedDevices.length} 台设备时间已同步`
+      );
+    } catch (err: any) {
+      onNotify('error', `校准偏差设备失败：${err?.message || err}`);
     } finally {
       setBusy(false);
     }
@@ -260,50 +337,93 @@ export function DevicesView({
 
   return (
     <>
+      {topbarCenterEl &&
+        createPortal(
+          <div className="topbar-segmented" role="group" aria-label="按连接状态筛选">
+            <button type="button" className={statusFilter === 'all' ? 'active' : ''} onClick={() => setStatusFilter('all')}>
+              全部
+              <span className="topbar-tab-count">{devices.length}</span>
+            </button>
+            <button
+              type="button"
+              className={statusFilter === 'connected' ? 'active' : ''}
+              onClick={() => setStatusFilter('connected')}
+            >
+              已连接
+              <span className="topbar-tab-count">{connectedCount}</span>
+            </button>
+            <button
+              type="button"
+              className={statusFilter === 'disconnected' ? 'active' : ''}
+              onClick={() => setStatusFilter('disconnected')}
+            >
+              未连接
+              <span className="topbar-tab-count">{disconnectedCount}</span>
+            </button>
+          </div>,
+          topbarCenterEl
+        )}
+
+      {topbarActionsEl &&
+        createPortal(
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={openCreateModal}>
+            <Plus size={13} />
+            新增设备
+          </button>,
+          topbarActionsEl
+        )}
+
       <div className="toolbar-row" style={{ justifyContent: 'space-between' }}>
         <div className="toolbar-row">
-          <button type="button" className="btn btn-primary" disabled={busy} onClick={handleConnectAll}>
-            <Plug size={14} />
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handleConnectAll}>
+            <Plug size={13} />
             全部连接
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn-sm"
             disabled={busy || connectedCount === 0}
             onClick={handleDisconnectAll}
           >
-            <Unplug size={14} />
+            <Unplug size={13} />
             全部断开 {connectedCount > 0 ? `(${connectedCount})` : ''}
           </button>
           <button
             type="button"
-            className="btn"
+            className="btn btn-sm"
             disabled={busy || connectedCount === 0}
             title={connectedCount === 0 ? '请先手动连接至少一台考勤机' : '将当前已连接考勤机的时钟同步为本机时间'}
             onClick={handleSyncAllTimes}
           >
-            <Clock size={14} />
+            <Clock size={13} />
             同步已连接时间 {connectedCount > 0 ? `(${connectedCount})` : ''}
           </button>
-          <button type="button" className="btn" disabled={busy} onClick={openCreateModal}>
-            <Plus size={14} />
-            新增设备
-          </button>
+          {showDriftPill && (
+            <div className="drift-alert-pill" role="status">
+              <button
+                type="button"
+                className="drift-alert-main"
+                disabled={busy}
+                title={`存在时间偏差：${driftedTooltip}，点击一键校准`}
+                onClick={handleSyncDriftedTimes}
+              >
+                <AlertTriangle size={12} />
+                <span>{driftedDevices.length} 台时间偏差 · 校准</span>
+              </button>
+              <button
+                type="button"
+                className="drift-alert-close"
+                aria-label="关闭时间偏差提示"
+                title="关闭本次提示"
+                onClick={() => setDismissedDriftKey(driftedKey)}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="toolbar-row">
-          <div className="segmented" role="group" aria-label="按连接状态筛选">
-            <button type="button" className={statusFilter === 'all' ? 'active' : ''} onClick={() => setStatusFilter('all')}>
-              全部 ({devices.length})
-            </button>
-            <button type="button" className={statusFilter === 'connected' ? 'active' : ''} onClick={() => setStatusFilter('connected')}>
-              已连接 ({connectedCount})
-            </button>
-            <button type="button" className={statusFilter === 'disconnected' ? 'active' : ''} onClick={() => setStatusFilter('disconnected')}>
-              未连接 ({disconnectedCount})
-            </button>
-          </div>
-
           <div className="segmented" role="group" aria-label="显示模式">
             <button
               type="button"
@@ -391,7 +511,7 @@ export function DevicesView({
                       </span>
                     </h3>
                     <div className="device-ip">
-                      <span>{dev.ip}:{dev.port}</span>
+                      <span>{formatDeviceAddr(dev.ip, dev.port)}</span>
                       <span>·</span>
                       <span>机号 {dev.sensorId || dev.id}</span>
                       {protoLabel && (
@@ -405,15 +525,17 @@ export function DevicesView({
 
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
                     {isConnected ? (
-                      <span className="badge badge-ok">
-                        <Plug size={10} /> 已连接
+                      <span className="status-plain ok">
+                        <span className="status-plain-dot" /> 已连接
                       </span>
                     ) : st?.error ? (
                       <span className="badge badge-danger" title={st.error}>
                         <WifiOff size={10} /> 失败
                       </span>
                     ) : (
-                      <span className="badge badge-neutral">未连接</span>
+                      <span className="status-plain muted">
+                        <span className="status-plain-dot" /> 未连接
+                      </span>
                     )}
                     <button
                       type="button"
@@ -454,16 +576,21 @@ export function DevicesView({
                       <span className="meta-val">
                         {hasData && st.deviceTime ? st.deviceTime.slice(5) : '-'}
                       </span>
-                      {drift && (
-                        <span
-                          className={`badge ${
-                            !isConnected ? 'badge-neutral' : drift.warn ? 'badge-warn' : 'badge-ok'
-                          }`}
-                          title={isConnected ? '实时时间偏差' : '上次连接时的历史偏差'}
-                        >
-                          {drift.label}
-                        </span>
-                      )}
+                      {drift &&
+                        (!isConnected || !drift.warn ? (
+                          <span
+                            className="status-plain muted"
+                            style={{ fontSize: 11.5 }}
+                            title={isConnected ? '实时时间偏差' : '上次连接时的历史偏差'}
+                          >
+                            {isConnected && <span className="status-plain-dot" />}
+                            {drift.label}
+                          </span>
+                        ) : (
+                          <span className="badge badge-warn" title="实时时间偏差，建议同步时间">
+                            {drift.label}
+                          </span>
+                        ))}
                     </span>
                   </div>
                   <div className="meta-row" title={hwTooltip}>
@@ -517,7 +644,6 @@ export function DevicesView({
                       <button
                         type="button"
                         className={`btn btn-sm ${drift?.warn ? 'btn-warn' : ''}`}
-                        style={{ marginLeft: 'auto' }}
                         disabled={busy}
                         title="将此考勤机时间同步为本机当前时间"
                         onClick={() => handleSyncTimeOne(dev)}
@@ -534,28 +660,41 @@ export function DevicesView({
                       </button>
                     </>
                   ) : (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={busy}
-                        onClick={() => handleConnectOne(dev)}
-                      >
-                        {pendingOp?.deviceId === dev.id && pendingOp.action === 'connect' ? (
-                          <>
-                            <Loader2 size={12} className="spin" /> 连接中…
-                          </>
-                        ) : (
-                          <>
-                            <Plug size={12} /> 连接设备
-                          </>
-                        )}
-                      </button>
-                      <span style={{ marginLeft: 'auto', fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        连接后可刷新 / 校时
-                      </span>
-                    </>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy}
+                      onClick={() => handleConnectOne(dev)}
+                    >
+                      {pendingOp?.deviceId === dev.id && pendingOp.action === 'connect' ? (
+                        <>
+                          <Loader2 size={12} className="spin" /> 连接中…
+                        </>
+                      ) : (
+                        <>
+                          <Plug size={12} /> 连接设备
+                        </>
+                      )}
+                    </button>
                   )}
+                  <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      title={`查看 ${dev.name} 单机名单`}
+                      onClick={() => onOpenDeviceUsers(dev.id)}
+                    >
+                      看名单
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      title={`查看 ${dev.name} 考勤记录`}
+                      onClick={() => onOpenDeviceLogs(dev.id)}
+                    >
+                      查考勤
+                    </button>
+                  </span>
                 </div>
               </div>
             );
@@ -564,14 +703,25 @@ export function DevicesView({
       ) : (
         <div className="table-card">
           <div tabIndex={0} role="region" aria-label="考勤设备列表" className="table-wrapper">
-            <table className="data-table">
+            <table className="data-table devices-table">
               <thead>
                 <tr>
                   <th className="cell-nowrap">考勤机</th>
-                  <th className="cell-nowrap">状态</th>
+                  <th className="cell-nowrap" style={{ width: 56 }}>状态</th>
                   <th className="cell-nowrap">IP / 机号</th>
-                  <th className="cell-nowrap">员工 / 指纹 / 人脸 / 记录</th>
-                  <th className="cell-nowrap">设备时间</th>
+                  <th className="cell-num" style={{ width: 48 }}>
+                    <span className="th-icon-label" title="员工数"><Users size={11} /> 员工</span>
+                  </th>
+                  <th className="cell-num" style={{ width: 48 }}>
+                    <span className="th-icon-label" title="指纹数"><Fingerprint size={11} /> 指纹</span>
+                  </th>
+                  <th className="cell-num" style={{ width: 48 }}>
+                    <span className="th-icon-label" title="人脸数"><Camera size={11} /> 人脸</span>
+                  </th>
+                  <th className="cell-num" style={{ width: 54 }}>
+                    <span className="th-icon-label" title="考勤记录数"><Clock size={11} /> 记录</span>
+                  </th>
+                  <th className="cell-nowrap" style={{ width: 96 }}>设备时间</th>
                   <th className="cell-nowrap" style={{ textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
@@ -585,66 +735,80 @@ export function DevicesView({
                   return (
                     <tr key={dev.id}>
                       <td className="cell-nowrap">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
                           <span className={`dev-dot ${isConnected ? 'connected' : ''}`} />
                           <span>{dev.name}</span>
                         </div>
                         {st?.sn && (
-                          <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                          <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 1 }}>
                             SN: {st.sn}
                           </div>
                         )}
                       </td>
                       <td className="cell-nowrap">
                         {isConnected ? (
-                          <span className="badge badge-ok"><Plug size={10} /> 已连接</span>
+                          <span className="status-plain ok">
+                            <span className="status-plain-dot" /> 在线
+                          </span>
                         ) : st?.error ? (
-                          <span className="badge badge-danger" title={st.error}><WifiOff size={10} /> 失败</span>
+                          <span className="badge badge-danger" title={st.error}>
+                            <WifiOff size={10} /> 失败
+                          </span>
                         ) : (
-                          <span className="badge badge-neutral">未连接</span>
+                          <span className="status-plain muted">
+                            <span className="status-plain-dot" /> 离线
+                          </span>
                         )}
                       </td>
-                      <td className="mono cell-nowrap" style={{ fontSize: 12 }}>
-                        <div>{dev.ip}:{dev.port}</div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          机号 {dev.sensorId || dev.id}{protoLabel ? ` · ${protoLabel}` : ''}
+                      <td className="mono cell-nowrap" style={{ fontSize: 11.5 }}>
+                        <div>{formatDeviceAddr(dev.ip, dev.port)}</div>
+                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                          #{dev.sensorId || dev.id}{protoLabel ? ` · ${protoLabel}` : ''}
                         </div>
                       </td>
-                      <td className="mono cell-nowrap" style={{ fontSize: 12 }}>
-                        {hasData ? (
-                          <span>
-                            {st.userCount} / {st.fpCount} / {st.faceCount} / {st.logCount}
-                          </span>
-                        ) : (
-                          <span style={{ color: 'var(--text-muted)' }}>-</span>
-                        )}
+                      <td className="cell-num">
+                        {hasData ? st.userCount : <span style={{ color: 'var(--text-muted)' }}>-</span>}
+                      </td>
+                      <td className="cell-num">
+                        {hasData ? st.fpCount : <span style={{ color: 'var(--text-muted)' }}>-</span>}
+                      </td>
+                      <td className="cell-num">
+                        {hasData ? st.faceCount : <span style={{ color: 'var(--text-muted)' }}>-</span>}
+                      </td>
+                      <td className="cell-num">
+                        {hasData ? st.logCount : <span style={{ color: 'var(--text-muted)' }}>-</span>}
                       </td>
                       <td className="cell-nowrap">
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <span className="mono" style={{ fontSize: 12 }}>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                          <span className="mono" style={{ fontSize: 11.5 }}>
                             {hasData && st.deviceTime ? st.deviceTime.slice(5) : '-'}
                           </span>
-                          {drift && (
-                            <span className={`badge ${!isConnected ? 'badge-neutral' : drift.warn ? 'badge-warn' : 'badge-ok'}`}>
-                              {drift.label}
-                            </span>
-                          )}
+                          {drift &&
+                            (!isConnected || !drift.warn ? (
+                              <span className="status-plain muted" style={{ fontSize: 10.5 }}>
+                                {drift.label}
+                              </span>
+                            ) : (
+                              <span className="badge badge-warn" style={{ width: 'fit-content', fontSize: 10.5, padding: '1px 5px' }}>
+                                {drift.label}
+                              </span>
+                            ))}
                         </div>
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <div className="device-row-actions">
                           {isConnected ? (
                             <>
                               <button
                                 type="button"
-                                className="btn btn-sm"
+                                className="btn btn-sm device-act-btn"
                                 style={{ color: 'var(--danger)', borderColor: 'var(--danger-soft)' }}
                                 disabled={busy}
                                 onClick={() => handleDisconnectOne(dev)}
                               >
                                 {pendingOp?.deviceId === dev.id && pendingOp.action === 'disconnect' ? (
                                   <>
-                                    <Loader2 size={12} className="spin" /> 断开中…
+                                    <Loader2 size={12} className="spin" /> 断开…
                                   </>
                                 ) : (
                                   <>
@@ -654,9 +818,10 @@ export function DevicesView({
                               </button>
                               <button
                                 type="button"
-                                className="btn btn-sm"
+                                className="btn btn-sm device-act-icon"
                                 disabled={busy}
                                 title="刷新此设备实时状态"
+                                aria-label={`刷新 ${dev.name}`}
                                 onClick={() => handleRefreshOne(dev)}
                               >
                                 <RefreshCw
@@ -666,26 +831,29 @@ export function DevicesView({
                               </button>
                               <button
                                 type="button"
-                                className={`btn btn-sm ${drift?.warn ? 'btn-warn' : ''}`}
+                                className={`btn btn-sm device-act-icon ${drift?.warn ? 'btn-warn' : ''}`}
                                 disabled={busy}
+                                title={drift?.warn ? `校准时间（${drift.label}）` : '校时'}
+                                aria-label={`校准 ${dev.name} 时间`}
                                 onClick={() => handleSyncTimeOne(dev)}
                               >
                                 {pendingOp?.deviceId === dev.id && pendingOp.action === 'syncTime' ? (
-                                  <>
-                                    <Loader2 size={12} className="spin" /> 校时中…
-                                  </>
+                                  <Loader2 size={12} className="spin" />
                                 ) : (
-                                  <>
-                                    <Clock size={12} /> 校时
-                                  </>
+                                  <Clock size={12} />
                                 )}
                               </button>
                             </>
                           ) : (
-                            <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => handleConnectOne(dev)}>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary device-act-btn"
+                              disabled={busy}
+                              onClick={() => handleConnectOne(dev)}
+                            >
                               {pendingOp?.deviceId === dev.id && pendingOp.action === 'connect' ? (
                                 <>
-                                  <Loader2 size={12} className="spin" /> 连接中…
+                                  <Loader2 size={12} className="spin" /> 连接…
                                 </>
                               ) : (
                                 <>
@@ -696,8 +864,27 @@ export function DevicesView({
                           )}
                           <button
                             type="button"
-                            className="btn btn-sm btn-ghost"
+                            className="btn btn-sm btn-ghost device-act-icon"
+                            title={`查看 ${dev.name} 单机名单`}
+                            aria-label={`查看 ${dev.name} 单机名单`}
+                            onClick={() => onOpenDeviceUsers(dev.id)}
+                          >
+                            <Users size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost device-act-icon"
+                            title={`查看 ${dev.name} 考勤记录`}
+                            aria-label={`查看 ${dev.name} 考勤记录`}
+                            onClick={() => onOpenDeviceLogs(dev.id)}
+                          >
+                            <Calendar size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost device-act-icon"
                             title="编辑设备配置 / 移除设备"
+                            aria-label={`设置 ${dev.name}`}
                             onClick={() => openEditModal(dev)}
                           >
                             <Settings size={13} />

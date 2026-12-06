@@ -178,6 +178,10 @@ func decodeZKStr(s string) string {
 	if s == "" {
 		return ""
 	}
+	// Under CP936 / GB18030, COM BSTR output is already decoded to proper Unicode.
+	if systemACP == 936 || systemACP == 54936 {
+		return s
+	}
 	raw := make([]byte, 0, len(s))
 	hasHigh := false
 	for _, r := range s {
@@ -1335,6 +1339,72 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 	h.enableDevice(mn, false)
 	defer h.enableDevice(mn, true)
 
+	type existingUserCred struct {
+		password string
+		card     string
+	}
+	var existingUsers map[string]existingUserCred
+	bulkLoaded := false
+	if syncInfo && (preserveCard || preservePwd) {
+		needLookupCount := 0
+		for _, rb := range rawBundles {
+			b, ok := rb.(map[string]any)
+			if !ok {
+				continue
+			}
+			if (preserveCard && paramStr(b, "card", "") == "") || (preservePwd && paramStr(b, "password", "") == "") {
+				needLookupCount++
+				if needLookupCount >= 2 {
+					break
+				}
+			}
+		}
+		if needLookupCount >= 2 {
+			total := len(rawBundles)
+			if total == 0 {
+				total = 1
+			}
+			emitProgress(reqID, 0, total, "正在读取设备现有卡号/密码映射...")
+			readAllOK := false
+			if r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn)); err == nil {
+				readAllOK = boolVal(r)
+				_ = r.Clear()
+			}
+			if readAllOK {
+				existingUsers = make(map[string]existingUserCred)
+				for {
+					var pinPtr, namePtr, pwdPtr *int16
+					var priv int32
+					var enabled int16
+					r, err := invokeExact(h.disp, "SSR_GetAllUserInfo",
+						vI4(mn), vBSTRRef(&pinPtr), vBSTRRef(&namePtr), vBSTRRef(&pwdPtr), vI4Ref(&priv), vBoolRef(&enabled))
+					if err != nil {
+						_ = readAndFreeBSTR(&pinPtr)
+						_ = readAndFreeBSTR(&namePtr)
+						_ = readAndFreeBSTR(&pwdPtr)
+						break
+					}
+					more := boolVal(r)
+					_ = r.Clear()
+					pin := strings.TrimSpace(readAndFreeBSTR(&pinPtr))
+					_ = readAndFreeBSTR(&namePtr)
+					existPwd := strings.TrimSpace(decodeZKStr(readAndFreeBSTR(&pwdPtr)))
+					if !more {
+						break
+					}
+					if pin == "" {
+						continue
+					}
+					existingUsers[pin] = existingUserCred{
+						password: existPwd,
+						card:     h.getStrCardNumber(),
+					}
+				}
+				bulkLoaded = true
+			}
+		}
+	}
+
 	results := make([]map[string]any, 0, len(rawBundles))
 	total := len(rawBundles)
 	for idx, rb := range rawBundles {
@@ -1354,7 +1424,16 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 			upwd := paramStr(b, "password", "")
 			card := paramStr(b, "card", "")
 			if (preserveCard && card == "") || (preservePwd && upwd == "") {
-				if _, existPwd, _, _, existCard, ok := h.ssrGetUserInfo(mn, pin); ok {
+				if bulkLoaded {
+					if exist, ok := existingUsers[pin]; ok {
+						if preserveCard && card == "" {
+							card = exist.card
+						}
+						if preservePwd && upwd == "" {
+							upwd = exist.password
+						}
+					}
+				} else if _, existPwd, _, _, existCard, ok := h.ssrGetUserInfo(mn, pin); ok {
 					if preserveCard && card == "" {
 						card = existCard
 					}

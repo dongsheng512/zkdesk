@@ -4,6 +4,7 @@ package worker
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -21,5 +22,37 @@ func TestLocateWineBinaryPrefersBundledRuntime(t *testing.T) {
 	got := locateWineBinary(rtDir)
 	if got != bundled {
 		t.Fatalf("locateWineBinary(%q) = %q, want bundled %q", rtDir, got, bundled)
+	}
+}
+
+func TestWineEnvForcesChineseUTF8Locale(t *testing.T) {
+	t.Setenv("LANG", "en_US.UTF-8")
+	t.Setenv("LC_ALL", "en_US.UTF-8")
+	t.Setenv("LC_CTYPE", "C")
+
+	m := &Manager{
+		wineBin:    "/tmp/wine/bin/wine",
+		winePrefix: "/tmp/wine64",
+	}
+	env := m.wineEnv()
+
+	counts := map[string]int{}
+	vals := map[string]string{}
+	for _, kv := range env {
+		key, val, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		counts[key]++
+		vals[key] = val
+	}
+
+	for _, key := range []string{"LANG", "LC_ALL", "LC_CTYPE"} {
+		if counts[key] != 1 {
+			t.Fatalf("expected exactly 1 %s entry in wineEnv, got %d", key, counts[key])
+		}
+		if vals[key] != "zh_CN.UTF-8" {
+			t.Fatalf("expected %s=zh_CN.UTF-8, got %q", key, vals[key])
+		}
 	}
 }

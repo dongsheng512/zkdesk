@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -700,4 +703,60 @@ func (s *ZKService) OpenDataDirectory() error {
 		return errors.New("应用上下文未就绪")
 	}
 	return s.app.Browser.OpenURL(fileDirURL(s.store.DataDir()))
+}
+
+// OpenPathInFinder reveals an existing file inside DataDir using the OS file manager
+// (`open -R` on macOS, `explorer /select,` on Windows).
+func (s *ZKService) OpenPathInFinder(path string) error {
+	raw := strings.TrimSpace(path)
+	if strings.Contains(raw, ";") {
+		for _, part := range strings.Split(raw, ";") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				raw = trimmed
+				break
+			}
+		}
+	}
+	if raw == "" {
+		return errors.New("文件路径为空")
+	}
+	dataDir := filepath.Clean(s.store.DataDir())
+	target := raw
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(dataDir, target)
+	}
+	target = filepath.Clean(target)
+
+	rel, err := filepath.Rel(dataDir, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+		return errors.New("仅允许定位应用数据目录内的文件")
+	}
+	if _, err := os.Stat(target); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errors.New("备份文件不存在或已被移除")
+		}
+		return err
+	}
+
+	switch runtime.GOOS {
+	case "darwin":
+		return startAndReap(exec.Command("open", "-R", target))
+	case "windows":
+		return startAndReap(exec.Command("explorer", "/select,"+target))
+	default:
+		if s.app == nil {
+			return errors.New("应用上下文未就绪")
+		}
+		return s.app.Browser.OpenURL(fileDirURL(filepath.Dir(target)))
+	}
+}
+
+func startAndReap(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }

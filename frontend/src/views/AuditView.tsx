@@ -1,6 +1,5 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import {
-  CheckCircle2,
   ClipboardList,
   FolderOpen,
   RefreshCw,
@@ -16,6 +15,13 @@ interface AuditViewProps {
   logs: OperationLog[];
   onReload: () => Promise<void>;
   onNotify: (type: 'info' | 'success' | 'error', text: string) => void;
+}
+
+function localDateKey(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
 }
 
 export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
@@ -47,6 +53,32 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
     });
   }, [logs, query, actionFilter, onlyFailed]);
 
+  const groupedLogs = useMemo(() => {
+    const now = new Date();
+    const todayKey = localDateKey(now);
+    const yest = new Date(now);
+    yest.setDate(now.getDate() - 1);
+    const yesterdayKey = localDateKey(yest);
+
+    const buckets: Array<{ key: string; label: string; items: OperationLog[] }> = [
+      { key: 'today', label: '今天', items: [] },
+      { key: 'yesterday', label: '昨天', items: [] },
+      { key: 'earlier', label: '更早', items: [] },
+    ];
+
+    for (const item of filtered) {
+      const dateStr = (item.timestamp || '').slice(0, 10);
+      if (dateStr === todayKey) {
+        buckets[0].items.push(item);
+      } else if (dateStr === yesterdayKey) {
+        buckets[1].items.push(item);
+      } else {
+        buckets[2].items.push(item);
+      }
+    }
+    return buckets.filter((b) => b.items.length > 0);
+  }, [filtered]);
+
   const handleClear = async () => {
     try {
       await ZK.ClearOperationLogs();
@@ -55,6 +87,14 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
       onNotify('info', '已清空本地操作记录（备份文件保留不变）');
     } catch (err: any) {
       onNotify('error', `清空失败：${err?.message || err}`);
+    }
+  };
+
+  const handleRevealBackup = async (backupPath: string) => {
+    try {
+      await ZK.OpenPathInFinder(backupPath);
+    } catch (err: any) {
+      onNotify('error', `无法定位备份文件：${err?.message || err}`);
     }
   };
 
@@ -109,6 +149,7 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
           <div className="search-box">
             <Search size={14} />
             <input
+              data-view-search="true"
               className="input"
               placeholder="搜索工号 / 设备 / 详情..."
               value={query}
@@ -137,44 +178,71 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((item) => (
-                  <tr key={item.id}>
-                    <td className="mono">{item.timestamp}</td>
-                    <td>
-                      <span className="badge badge-accent">{item.actionLabel || item.action}</span>
-                    </td>
-                    <td style={{ fontWeight: 550 }}>{item.target}</td>
-                    <td>
-                      <div>{item.summary}</div>
-                      {item.detail && (
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            color: item.success ? 'var(--text-muted)' : 'var(--danger)',
-                            marginTop: 2,
-                          }}
-                        >
-                          {item.detail}
-                        </div>
-                      )}
-                      {item.backupPath && (
-                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
-                          备份：{item.backupPath.split('/').pop()}
-                        </div>
-                      )}
-                    </td>
-                    <td>
-                      {item.success ? (
-                        <span className="badge badge-ok">
-                          <CheckCircle2 size={11} /> 成功
-                        </span>
-                      ) : (
-                        <span className="badge badge-danger">
-                          <XCircle size={11} /> 失败
-                        </span>
-                      )}
-                    </td>
-                  </tr>
+                {groupedLogs.map((group) => (
+                  <Fragment key={group.key}>
+                    <tr className="audit-group-row">
+                      <td colSpan={5}>
+                        {group.label} ({group.items.length})
+                      </td>
+                    </tr>
+                    {group.items.map((item) => (
+                      <tr key={item.id} className={item.success ? '' : 'row-failed'}>
+                        <td className="mono">{item.timestamp}</td>
+                        <td>
+                          <span className="badge badge-accent">{item.actionLabel || item.action}</span>
+                        </td>
+                        <td style={{ fontWeight: 550 }}>{item.target}</td>
+                        <td>
+                          <div>{item.summary}</div>
+                          {item.detail && (
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: item.success ? 'var(--text-muted)' : 'var(--danger)',
+                                marginTop: 2,
+                              }}
+                            >
+                              {item.detail}
+                            </div>
+                          )}
+                          {item.backupPath && (() => {
+                            const backupPaths = item.backupPath
+                              .split(/\s*;\s*/)
+                              .map((p) => p.trim())
+                              .filter(Boolean);
+                            if (backupPaths.length === 0) return null;
+                            return (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                                {backupPaths.map((p) => (
+                                  <button
+                                    key={p}
+                                    type="button"
+                                    className="audit-backup-btn mono"
+                                    title={`在文件管理器中定位：${p}`}
+                                    onClick={() => handleRevealBackup(p)}
+                                  >
+                                    <FolderOpen size={11} />
+                                    备份：{p.split(/[/\\]/).pop()}
+                                  </button>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                        </td>
+                        <td>
+                          {item.success ? (
+                            <span className="status-plain ok">
+                              <span className="status-plain-dot" /> 成功
+                            </span>
+                          ) : (
+                            <span className="badge badge-danger">
+                              <XCircle size={11} /> 失败
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </Fragment>
                 ))}
               </tbody>
             </table>

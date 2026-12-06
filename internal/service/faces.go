@@ -151,7 +151,7 @@ func (s *ZKService) DownloadAllFaces(deviceID string, pins []string) (models.Dow
 	outDir := s.store.DeviceFaceDir(dev.ID)
 	s.emitProgress("faces", fmt.Sprintf("正在从 %s 批量下载人脸照片...", dev.Name), 1, 2, false)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), longReadHardTimeout)
 	defer cancel()
 	params := deviceParams(dev)
 	params["out_dir"] = outDir
@@ -170,7 +170,7 @@ func (s *ZKService) DownloadAllFaces(deviceID string, pins []string) (models.Dow
 			Error string `json:"error"`
 		} `json:"failed"`
 	}
-	if err := s.worker.CallWithProgress(ctx, "download_faces", params, &resp, func(cur, total int, msg string) {
+	if err := s.worker.CallWithIdleTimeout(ctx, readBundleIdleTimeout, "download_faces", params, &resp, func(cur, total int, msg string) {
 		s.emitProgress("faces", fmt.Sprintf("[%s] %s", dev.Name, msg), cur, total, false)
 	}); err != nil {
 		s.emitProgress("faces", "批量下载失败: "+err.Error(), 0, 1, true)

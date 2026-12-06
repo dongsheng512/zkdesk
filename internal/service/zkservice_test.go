@@ -1,8 +1,10 @@
 package service
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"zk_mac/internal/models"
 	"zk_mac/internal/store"
@@ -177,6 +179,31 @@ func TestOpenDirectoryGuardsAndURLEncoding(t *testing.T) {
 	}
 }
 
+func TestOpenPathInFinderValidation(t *testing.T) {
+	svc, st := newTestService(t)
+
+	if err := svc.OpenPathInFinder(""); err == nil {
+		t.Fatalf("expected empty path to fail")
+	}
+	if err := svc.OpenPathInFinder("/etc/passwd"); err == nil {
+		t.Fatalf("expected outside absolute path to be rejected")
+	}
+	if err := svc.OpenPathInFinder(filepath.Join(st.DataDir(), "..", "outside.json")); err == nil {
+		t.Fatalf("expected traversal path to be rejected")
+	}
+	if err := svc.OpenPathInFinder(filepath.Join(st.BackupsDir(), "missing.json")); err == nil {
+		t.Fatalf("expected missing file inside data dir to return error")
+	}
+	multiMissing := filepath.Join(st.BackupsDir(), "a.json") + "; " + filepath.Join(st.BackupsDir(), "b.json")
+	if err := svc.OpenPathInFinder(multiMissing); err == nil || !strings.Contains(err.Error(), "备份文件不存在或已被移除") {
+		t.Fatalf("expected semicolon-joined missing path to resolve first entry cleanly, got: %v", err)
+	}
+	multiOutside := "/etc/passwd; " + filepath.Join(st.BackupsDir(), "b.json")
+	if err := svc.OpenPathInFinder(multiOutside); err == nil || !strings.Contains(err.Error(), "仅允许定位应用数据目录内的文件") {
+		t.Fatalf("expected semicolon-joined outside path to be rejected, got: %v", err)
+	}
+}
+
 func TestFaceGalleryIsLazyAndLoadsOnDemand(t *testing.T) {
 	svc, st := newTestService(t)
 
@@ -210,5 +237,42 @@ func TestFaceGalleryIsLazyAndLoadsOnDemand(t *testing.T) {
 	}
 	if _, err := svc.GetLocalFaceDataURL("../178"); err == nil {
 		t.Fatalf("expected GetLocalFaceDataURL to reject traversal PIN")
+	}
+}
+
+func TestChunkUserBundlesAndDynamicTimeout(t *testing.T) {
+	bundles := make([]map[string]any, 60)
+	for i := range bundles {
+		face := ""
+		if i%2 == 0 {
+			face = "ZmFrZQ=="
+		}
+		bundles[i] = map[string]any{
+			"pin":         i + 1,
+			"face_base64": face,
+		}
+	}
+
+	chunks := chunkUserBundles(bundles, writeBundleChunkSize)
+	if len(chunks) != 3 {
+		t.Fatalf("expected 3 chunks for 60 bundles with size %d, got %d", writeBundleChunkSize, len(chunks))
+	}
+	if len(chunks[0]) != 25 || len(chunks[1]) != 25 || len(chunks[2]) != 10 {
+		t.Fatalf("unexpected chunk sizes: %d, %d, %d", len(chunks[0]), len(chunks[1]), len(chunks[2]))
+	}
+
+	minTimeout := computeWriteChunkTimeout(chunks[2], false)
+	if minTimeout != 180*time.Second {
+		t.Fatalf("expected minimum chunk timeout 180s, got %v", minTimeout)
+	}
+
+	faceChunk := make([]map[string]any, 25)
+	for i := range faceChunk {
+		faceChunk[i] = map[string]any{"face_base64": "ZmFrZQ=="}
+	}
+	// 60s + 25*4s + 25*10s = 410s
+	faceTimeout := computeWriteChunkTimeout(faceChunk, true)
+	if faceTimeout != 410*time.Second {
+		t.Fatalf("expected dynamic face chunk timeout 410s, got %v", faceTimeout)
 	}
 }

@@ -538,7 +538,7 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 		}
 		s.emitProgress("pull_master", fmt.Sprintf("正在从 %s 读取员工数据到本地库 (%d/%d)...", dev.Name, devIdx+1, len(req.DeviceIDs)), devIdx+1, len(req.DeviceIDs), false)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), longReadHardTimeout)
 		params := deviceParams(dev)
 		params["pins"] = req.PINs
 		params["include_fp"] = req.IncludeFP
@@ -560,7 +560,7 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 				} `json:"fingerprints"`
 			} `json:"bundles"`
 		}
-		err = s.worker.CallWithProgress(ctx, "read_user_bundle", params, &bundleResp, func(cur, total int, msg string) {
+		err = s.worker.CallWithIdleTimeout(ctx, readBundleIdleTimeout, "read_user_bundle", params, &bundleResp, func(cur, total int, msg string) {
 			s.emitProgress("pull_master", fmt.Sprintf("[%s] %s", dev.Name, msg), cur, total, false)
 		})
 		cancel()
@@ -678,6 +678,143 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 	return resp, nil
 }
 
+const (
+	writeBundleChunkSize   = 25
+	writeBundleIdleTimeout = 75 * time.Second
+	readBundleIdleTimeout  = 90 * time.Second
+	longReadHardTimeout    = 15 * time.Minute
+)
+
+func chunkUserBundles(bundles []map[string]any, size int) [][]map[string]any {
+	if len(bundles) == 0 {
+		return nil
+	}
+	if size <= 0 || len(bundles) <= size {
+		return [][]map[string]any{bundles}
+	}
+	chunks := make([][]map[string]any, 0, (len(bundles)+size-1)/size)
+	for start := 0; start < len(bundles); start += size {
+		end := start + size
+		if end > len(bundles) {
+			end = len(bundles)
+		}
+		chunks = append(chunks, bundles[start:end])
+	}
+	return chunks
+}
+
+func computeWriteChunkTimeout(chunk []map[string]any, syncFace bool) time.Duration {
+	timeout := 60*time.Second + time.Duration(len(chunk))*4*time.Second
+	if syncFace {
+		faceCount := 0
+		for _, b := range chunk {
+			if b64, _ := b["face_base64"].(string); b64 != "" {
+				faceCount++
+			}
+		}
+		timeout += time.Duration(faceCount) * 10 * time.Second
+	}
+	if timeout < 180*time.Second {
+		return 180 * time.Second
+	}
+	return timeout
+}
+
+func (s *ZKService) writeBundlesChunked(
+	taskName string,
+	tDev models.DeviceConfig,
+	bundles []map[string]any,
+	syncInfo, syncFP, syncFace, preserveCard, preservePwd bool,
+) models.SyncDeviceResult {
+	if !s.isDeviceConnected(tDev.ID) {
+		return models.SyncDeviceResult{
+			DeviceID:   tDev.ID,
+			DeviceName: tDev.Name,
+			Success:    false,
+			Error:      fmt.Sprintf("设备 %s (%s:%d) 连接已断开，请先重新连接", tDev.Name, tDev.IP, tDev.Port),
+		}
+	}
+
+	chunks := chunkUserBundles(bundles, writeBundleChunkSize)
+	allItems := make([]models.SyncUserItemResult, 0, len(bundles))
+	allOK := true
+	errUsers := 0
+	offset := 0
+
+	for chunkIdx, chunk := range chunks {
+		wCtx, cancelW := context.WithTimeout(context.Background(), computeWriteChunkTimeout(chunk, syncFace))
+		wParams := deviceParams(tDev)
+		wParams["bundles"] = chunk
+		wParams["sync_info"] = syncInfo
+		wParams["sync_fp"] = syncFP
+		wParams["sync_face"] = syncFace
+		wParams["preserve_card_if_empty"] = preserveCard
+		wParams["preserve_pwd_if_empty"] = preservePwd
+
+		var wResp struct {
+			Results []struct {
+				PIN      string   `json:"pin"`
+				InfoOK   bool     `json:"info_ok"`
+				FPSynced int      `json:"fp_synced"`
+				FaceOK   bool     `json:"face_ok"`
+				Errors   []string `json:"errors"`
+			} `json:"results"`
+		}
+		curOffset := offset
+		err := s.worker.CallWithIdleTimeout(wCtx, writeBundleIdleTimeout, "write_user_bundle", wParams, &wResp, func(cur, _ int, msg string) {
+			globalCur := curOffset + cur
+			if globalCur <= 0 {
+				globalCur = curOffset + 1
+			}
+			if globalCur > len(bundles) {
+				globalCur = len(bundles)
+			}
+			s.emitProgress(taskName, fmt.Sprintf("[%s] %s（全局 %d/%d）", tDev.Name, msg, globalCur, len(bundles)), globalCur, len(bundles), false)
+		})
+		cancelW()
+		if err != nil {
+			errMsg := err.Error()
+			if len(allItems) > 0 {
+				errMsg = fmt.Sprintf("已写入前 %d/%d 人，第 %d 批失败：%s", len(allItems), len(bundles), chunkIdx+1, err.Error())
+			}
+			return models.SyncDeviceResult{
+				DeviceID:   tDev.ID,
+				DeviceName: tDev.Name,
+				Success:    false,
+				Error:      errMsg,
+				Items:      allItems,
+			}
+		}
+
+		for _, it := range wResp.Results {
+			if len(it.Errors) > 0 {
+				allOK = false
+				errUsers++
+			}
+			allItems = append(allItems, models.SyncUserItemResult{
+				PIN:      it.PIN,
+				InfoOK:   it.InfoOK,
+				FPSynced: it.FPSynced,
+				FaceOK:   it.FaceOK,
+				Errors:   it.Errors,
+			})
+		}
+		offset += len(chunk)
+	}
+
+	res := models.SyncDeviceResult{
+		DeviceID:   tDev.ID,
+		DeviceName: tDev.Name,
+		Success:    allOK,
+		Items:      allItems,
+	}
+	if !allOK {
+		okUsers := len(allItems) - errUsers
+		res.Error = fmt.Sprintf("写入完成 %d/%d 人，其中 %d 人存在单项错误", okUsers, len(allItems), errUsers)
+	}
+	return res
+}
+
 // PushMasterToDevices pushes selected users from the local master DB to selected attendance terminals.
 func (s *ZKService) PushMasterToDevices(req models.PushMasterToDevicesRequest) (models.SyncUsersResponse, error) {
 	if len(req.PINs) == 0 {
@@ -758,59 +895,19 @@ func (s *ZKService) PushMasterToDevices(req models.PushMasterToDevicesRequest) (
 			resp.Results = append(resp.Results, models.SyncDeviceResult{DeviceID: targetID, Success: false, Error: err.Error()})
 			continue
 		}
-		s.emitProgress("push_master", fmt.Sprintf("正在下发 %d 人到 %s (%d/%d)...", len(bundles), tDev.Name, i+1, len(req.DeviceIDs)), i+1, len(req.DeviceIDs), false)
+		s.emitProgress("push_master", fmt.Sprintf("正在下发 %d 人到 %s (%d/%d)...", len(bundles), tDev.Name, i+1, len(req.DeviceIDs)), 1, len(bundles), false)
 
-		wCtx, cancelW := context.WithTimeout(context.Background(), 180*time.Second)
-		wParams := deviceParams(tDev)
-		wParams["bundles"] = bundles
-		wParams["sync_info"] = req.SyncInfo
-		wParams["sync_fp"] = req.SyncFP
-		wParams["sync_face"] = req.SyncFace
-		wParams["preserve_card_if_empty"] = req.PreserveCardIfEmpty
-		wParams["preserve_pwd_if_empty"] = req.PreservePwdIfEmpty
-
-		var wResp struct {
-			Results []struct {
-				PIN      string   `json:"pin"`
-				InfoOK   bool     `json:"info_ok"`
-				FPSynced int      `json:"fp_synced"`
-				FaceOK   bool     `json:"face_ok"`
-				Errors   []string `json:"errors"`
-			} `json:"results"`
-		}
-		err = s.worker.CallWithProgress(wCtx, "write_user_bundle", wParams, &wResp, func(cur, total int, msg string) {
-			s.emitProgress("push_master", fmt.Sprintf("[%s] %s", tDev.Name, msg), cur, total, false)
-		})
-		cancelW()
-		if err != nil {
-			resp.Results = append(resp.Results, models.SyncDeviceResult{
-				DeviceID:   tDev.ID,
-				DeviceName: tDev.Name,
-				Success:    false,
-				Error:      err.Error(),
-			})
-			continue
-		}
-		items := make([]models.SyncUserItemResult, 0, len(wResp.Results))
-		allOK := true
-		for _, it := range wResp.Results {
-			if len(it.Errors) > 0 {
-				allOK = false
-			}
-			items = append(items, models.SyncUserItemResult{
-				PIN:      it.PIN,
-				InfoOK:   it.InfoOK,
-				FPSynced: it.FPSynced,
-				FaceOK:   it.FaceOK,
-				Errors:   it.Errors,
-			})
-		}
-		resp.Results = append(resp.Results, models.SyncDeviceResult{
-			DeviceID:   tDev.ID,
-			DeviceName: tDev.Name,
-			Success:    allOK,
-			Items:      items,
-		})
+		devRes := s.writeBundlesChunked(
+			"push_master",
+			tDev,
+			bundles,
+			req.SyncInfo,
+			req.SyncFP,
+			req.SyncFace,
+			req.PreserveCardIfEmpty,
+			req.PreservePwdIfEmpty,
+		)
+		resp.Results = append(resp.Results, devRes)
 	}
 
 	allSyncOK := true

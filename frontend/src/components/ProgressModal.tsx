@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { ProgressEvent } from '../../bindings/zk_mac/internal/models';
 
 interface ProgressModalProps {
@@ -23,25 +24,50 @@ const TASK_TITLES: Record<string, string> = {
   logs: '正在拉取考勤打卡数据',
 };
 
+const NON_BLOCKING_TASKS = new Set([
+  'logs',
+  'pull_logs',
+  'users',
+  'refresh_users',
+  'faces',
+  'download_faces',
+  'pull_master',
+  'probe',
+  'connect',
+]);
+
 /**
- * Centered translucent loading HUD using native <dialog> (showModal).
- * - Only renders a determinate progress bar when total > 1 to avoid fake 100% bars on single-step RPCs.
- * - Prevents Esc dismissal during active hardware I/O.
+ * Adaptive progress indicator:
+ * - Read-only tasks use a collapsible non-blocking bottom-right floating bar so the window stays interactive.
+ * - Write/delete hardware mutations keep the modal <dialog> (showModal) to prevent accidental edits.
  */
 export function ProgressModal({ progress }: ProgressModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
-  const open = Boolean(progress);
+  const [collapsed, setCollapsed] = useState(false);
+
+  const isNonBlocking = Boolean(progress && NON_BLOCKING_TASKS.has(progress.task));
+  const modalOpen = Boolean(progress && !isNonBlocking);
+
+  useEffect(() => {
+    if (!progress) {
+      setCollapsed(false);
+    }
+  }, [progress === null]);
+
+  useEffect(() => {
+    setCollapsed(false);
+  }, [progress?.task]);
 
   useEffect(() => {
     const dlg = ref.current;
     if (!dlg) return;
-    if (open && !dlg.open) {
+    if (modalOpen && !dlg.open) {
       dlg.showModal();
-    } else if (!open && dlg.open) {
+    } else if (!modalOpen && dlg.open) {
       dlg.close();
     }
-  }, [open]);
+  }, [modalOpen]);
 
   const title = progress ? TASK_TITLES[progress.task] || '正在与考勤机通讯' : '正在处理';
   const showBar = Boolean(progress && progress.total > 1);
@@ -51,30 +77,78 @@ export function ProgressModal({ progress }: ProgressModalProps) {
       : 0;
 
   return (
-    <dialog
-      ref={ref}
-      className="progress-hud-dialog"
-      aria-labelledby={titleId}
-      aria-busy="true"
-      onCancel={(e) => e.preventDefault()}
-    >
-      <div className="progress-hud-spinner" aria-hidden="true">
-        <span className="progress-hud-ring" />
-      </div>
-      <div id={titleId} className="progress-hud-title">
-        {title}
-      </div>
-      <div className="progress-hud-msg">{progress?.message || '请稍候...'}</div>
-      {showBar && progress && (
-        <div className="progress-hud-bar-wrap">
-          <div className="progress-hud-bar-track" aria-hidden="true">
-            <div className="progress-hud-bar-fill" style={{ width: `${pct}%` }} />
+    <>
+      <dialog
+        ref={ref}
+        className="progress-hud-dialog"
+        aria-labelledby={titleId}
+        aria-busy={modalOpen ? 'true' : undefined}
+        onCancel={(e) => e.preventDefault()}
+      >
+        <div className="progress-hud-spinner" aria-hidden="true">
+          <span className="progress-hud-ring" />
+        </div>
+        <div id={titleId} className="progress-hud-title">
+          {title}
+        </div>
+        <div className="progress-hud-msg">{progress?.message || '请稍候...'}</div>
+        {showBar && progress && (
+          <div className="progress-hud-bar-wrap">
+            <div className="progress-hud-bar-track" aria-hidden="true">
+              <div className="progress-hud-bar-fill" style={{ width: `${pct}%` }} />
+            </div>
+            <span className="progress-hud-step mono">
+              {progress.current} / {progress.total}
+            </span>
           </div>
-          <span className="progress-hud-step mono">
-            {progress.current} / {progress.total}
-          </span>
+        )}
+      </dialog>
+
+      {isNonBlocking && progress && (
+        <div
+          className={`progress-floating-bar ${collapsed ? 'collapsed' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="progress-floating-head">
+            <Loader2 size={14} className="spin" style={{ color: 'var(--accent)', flexShrink: 0 }} />
+            <span className="progress-floating-title">{title}</span>
+            {showBar && (
+              <span className="progress-hud-step mono" style={{ marginLeft: 'auto' }}>
+                {progress.current}/{progress.total}
+              </span>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{
+                width: 22,
+                height: 22,
+                padding: 0,
+                marginLeft: showBar ? 2 : 'auto',
+              }}
+              aria-label={collapsed ? '展开进度详情' : '折叠进度提示'}
+              title={collapsed ? '展开进度详情' : '折叠为紧凑胶囊'}
+              onClick={() => setCollapsed((c) => !c)}
+            >
+              {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          </div>
+
+          {!collapsed && (
+            <>
+              <div className="progress-floating-msg" title={progress.message}>
+                {progress.message || '请稍候...'}
+              </div>
+              {showBar && (
+                <div className="progress-hud-bar-track" aria-hidden="true">
+                  <div className="progress-hud-bar-fill" style={{ width: `${pct}%` }} />
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
-    </dialog>
+    </>
   );
 }

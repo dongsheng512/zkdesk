@@ -156,6 +156,7 @@ tasks:
       - cp -R runtime "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/runtime"
       - mkdir -p "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/runtime/wine"
       - rsync -a --exclude='share/wine/gecko' --exclude='share/wine/mono' --exclude='lib/wine/i386-windows' "{{.WINE_SOURCE}}/" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/runtime/wine/"
+      - python3 build/darwin/trim_wine.py "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/runtime/wine"
       - |
         cat <<'EOF' > "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Resources/runtime/wine/LGPL-2.1-NOTICE.txt"
         This bundle includes unmodified Wine runtime binaries redistributed under the

@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
-  ArrowRight,
   Calendar,
-  CheckCircle2,
   ChevronDown,
   Clock,
   Database,
@@ -13,6 +12,7 @@ import {
   FileText,
   Filter,
   Info,
+  Plug,
   RefreshCw,
   RotateCcw,
   Search,
@@ -36,11 +36,24 @@ interface LogsViewProps {
   statuses: Record<string, DeviceStatus | undefined>;
   logsData: PullLogsResponse;
   busy: boolean;
+  topbarCenterEl: HTMLDivElement | null;
+  topbarActionsEl: HTMLDivElement | null;
+  initialDeviceNav?: { deviceId: string; seq: number } | null;
   onLogsChange: (data: PullLogsResponse) => void;
   onAuditChanged: () => void;
-  onGoToDevices: () => void;
+  onOpenDevicePopover: () => void;
   onNotify: (type: 'info' | 'success' | 'error', text: string) => void;
   setBusy: (v: boolean) => void;
+}
+
+const LOGS_VIEW_MODE_KEY = 'zkdesk:logs_view_mode';
+
+function readStoredLogsViewMode(): 'summary' | 'raw' {
+  try {
+    return window.localStorage.getItem(LOGS_VIEW_MODE_KEY) === 'raw' ? 'raw' : 'summary';
+  } catch {
+    return 'summary';
+  }
 }
 
 type DatePreset = 'today' | '7d' | 'month' | 'prevMonth';
@@ -108,9 +121,12 @@ export function LogsView({
   statuses,
   logsData,
   busy,
+  topbarCenterEl,
+  topbarActionsEl,
+  initialDeviceNav,
   onLogsChange,
   onAuditChanged,
-  onGoToDevices,
+  onOpenDevicePopover,
   onNotify,
   setBusy,
 }: LogsViewProps) {
@@ -136,12 +152,27 @@ export function LogsView({
     [startDate, endDate]
   );
 
-  // Default view: raw punch stream
-  const [viewMode, setViewMode] = useState<'summary' | 'raw'>('raw');
+  // Default view: daily summary (persisted via localStorage)
+  const [viewMode, setViewMode] = useState<'summary' | 'raw'>(readStoredLogsViewMode);
   const [query, setQuery] = useState('');
   const [filterDept, setFilterDept] = useState('');
   const [filterVerify, setFilterVerify] = useState('');
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
+
+  const changeViewMode = (next: 'summary' | 'raw') => {
+    setViewMode(next);
+    try {
+      window.localStorage.setItem(LOGS_VIEW_MODE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    if (initialDeviceNav?.deviceId) {
+      setFilterDeviceId(initialDeviceNav.deviceId);
+    }
+  }, [initialDeviceNav]);
 
   // Modals: Hardware Pull Confirm, Local Archive Overview, Local Archive Prune, Daily Punch Detail
   const [pullModal, setPullModal] = useState<PullModalState | null>(null);
@@ -280,7 +311,8 @@ export function LogsView({
   // ==================== Hardware Pull Modal (Pre-selects Connected Devices!) ====================
   const openPullModal = () => {
     if (connectedDeviceIds.length === 0) {
-      onNotify('error', '当前没有已连接的考勤机，请先在「设备总览」中手动连接');
+      onOpenDevicePopover();
+      onNotify('info', '当前没有已连接的考勤机，请在右上角设备面板中先连接');
       return;
     }
     setPullModal({
@@ -544,98 +576,88 @@ export function LogsView({
     pullModal && pullModal.startDate && pullModal.endDate && pullModal.startDate > pullModal.endDate
   );
 
+  const errorSummaries = (logsData.summaries || []).filter((s) => !!s.error);
+  const showControlFooter =
+    invalidDateRange ||
+    errorSummaries.length > 0 ||
+    (!querying && (logsData.total || 0) === 0 && (logsData.summaries || []).length === 0);
+
   return (
     <>
-      <div className="card logs-control-card">
-        {/* Row 1: 数据采集入库（左） + 查询结果导出（右），彻底与本地筛选解耦 */}
-        <div className="logs-control-row">
-          <div className="toolbar-row" style={{ gap: 6 }}>
-            {connectedDeviceIds.length === 0 ? (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={onGoToDevices}
-                title="拉取最新打卡前需先在「设备总览」中手动连接考勤机；浏览与导出本地历史无需连接"
-              >
-                去设备总览连接 <ArrowRight size={13} />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={busy}
-                onClick={openPullModal}
-                title="弹窗手动选择要拉取的考勤机与日期范围，并自动去重合并到本地累计库"
-              >
-                <RefreshCw size={13} className={busy ? 'spin' : ''} />
-                拉取考勤 ({connectedDeviceIds.length} 台在线)
-              </button>
-            )}
-
+      {topbarCenterEl &&
+        createPortal(
+          <div className="topbar-segmented" role="group" aria-label="视图模式">
             <button
               type="button"
-              className="btn btn-sm"
+              className={viewMode === 'summary' ? 'active' : ''}
+              onClick={() => changeViewMode('summary')}
+            >
+              每日汇总
+              <span className="topbar-tab-count">{(logsData.dailySummary || []).length}</span>
+            </button>
+            <button
+              type="button"
+              className={viewMode === 'raw' ? 'active' : ''}
+              onClick={() => changeViewMode('raw')}
+            >
+              原始流水
+              <span className="topbar-tab-count">{logsData.total || 0}</span>
+            </button>
+          </div>,
+          topbarCenterEl
+        )}
+
+      {topbarActionsEl &&
+        createPortal(
+          <>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
               disabled={busy}
-              title="导入历史或其它校区的 ZKTime .ABT / .TXT 考勤文件并去重合并到本地库"
-              onClick={handleImportABT}
+              onClick={openPullModal}
+              title={
+                connectedDeviceIds.length === 0
+                  ? '点击打开右上角设备连接面板，连接后即可增量拉取打卡'
+                  : '弹窗手动选择要拉取的考勤机与日期范围，并自动去重合并到本地累计库'
+              }
             >
-              <Upload size={13} /> 导入 .ABT
-            </button>
-
-            <button
-              type="button"
-              className="archive-pill-btn"
-              onClick={openArchiveOverview}
-              title="点击查看各考勤机在本地累计库中的条数与日期覆盖范围"
-            >
-              <Database size={12} />
-              <span>本地累计库：{logsData.archiveTotal || 0} 条</span>
-              <Info size={11} />
-            </button>
-          </div>
-
-          <div className="toolbar-row" style={{ gap: 6, flexShrink: 0 }}>
-            {isNarrowed && (
-              <span
-                className="badge badge-info"
-                title="导出按钮将精确导出当前搜索/筛选后的查询结果"
-              >
-                <Filter size={10} /> 已筛选
-              </span>
-            )}
-
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={queriedRecords.length === 0}
-              title={`导出当前查询结果到双 Sheet Excel（${queriedSummaryCount} 条日汇总 + ${queriedRecords.length} 条流水）`}
-              onClick={() => handleExport('xlsx')}
-            >
-              <FileSpreadsheet size={13} />
-              导出 Excel
-              {queriedRecords.length > 0 && (
-                <span className="export-count-pill">{queriedRecords.length}</span>
+              {connectedDeviceIds.length === 0 ? (
+                <>
+                  <Plug size={13} /> 拉取考勤
+                </>
+              ) : (
+                <>
+                  <RefreshCw size={13} className={busy ? 'spin' : ''} />
+                  拉取考勤 ({connectedDeviceIds.length})
+                </>
               )}
             </button>
 
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={queriedRecords.length === 0}
-              onClick={() => handleExport('abt')}
-              title={`导出当前查询的 ${queriedRecords.length} 条流水为原版 ZKTime 5.0 兼容 .ABT 格式`}
-            >
-              <FileArchive size={13} /> 导出 .ABT
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={queriedRecords.length === 0 && (logsData.records || []).length === 0}
-              {...({ popoverTarget: exportPopoverId } as Record<string, string>)}
-            >
-              更多导出 <ChevronDown size={13} />
-            </button>
+            <div className="split-btn">
+              <button
+                type="button"
+                className="btn btn-sm split-btn-main"
+                disabled={queriedRecords.length === 0}
+                title={`导出当前查询结果到双 Sheet Excel（${queriedSummaryCount} 条日汇总 + ${queriedRecords.length} 条流水）`}
+                onClick={() => handleExport('xlsx')}
+              >
+                <FileSpreadsheet size={13} />
+                导出 Excel
+                {queriedRecords.length > 0 && (
+                  <span className="export-count-pill">{queriedRecords.length}</span>
+                )}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm split-btn-caret"
+                aria-label="更多导出格式"
+                disabled={queriedRecords.length === 0 && (logsData.records || []).length === 0}
+                title="更多导出格式（.ABT / CSV / GBK TXT）"
+                {...({ popoverTarget: exportPopoverId } as Record<string, string>)}
+              >
+                <ChevronDown size={13} />
+              </button>
+            </div>
 
             <div
               id={exportPopoverId}
@@ -643,6 +665,17 @@ export function LogsView({
               {...({ popover: 'auto' } as Record<string, string>)}
               className="export-popover"
             >
+              <button
+                type="button"
+                className="export-popover-item"
+                disabled={queriedRecords.length === 0}
+                onClick={() => handleExport('abt')}
+                title={`导出当前查询的 ${queriedRecords.length} 条流水为原版 ZKTime 5.0 兼容 .ABT 格式`}
+              >
+                <FileArchive size={14} />
+                <span>导出 .ABT</span>
+                <span className="export-popover-sub">{queriedRecords.length} 条</span>
+              </button>
               <button
                 type="button"
                 className="export-popover-item"
@@ -691,10 +724,12 @@ export function LogsView({
                 </>
               )}
             </div>
-          </div>
-        </div>
+          </>,
+          topbarActionsEl
+        )}
 
-        {/* Row 2: 本地查询条件栏（日期 + 快捷区间 + 考勤机筛选，变更即时查本地库，适配 5~20+ 台设备） */}
+      <div className="card logs-control-card">
+        {/* Row 1: 日期筛选 + 考勤机范围 + 本地库/导入 */}
         <div className="logs-control-row">
           <div className="toolbar-row" style={{ gap: 8 }}>
             <div className="date-range-group">
@@ -742,7 +777,7 @@ export function LogsView({
               value={filterDeviceId}
               onChange={(e) => setFilterDeviceId(e.target.value)}
             >
-              <option value="">全部考勤机 ({enabledDevices.length} 台合并)</option>
+              <option value="">全部考勤机 ({enabledDevices.length} 台)</option>
               {enabledDevices.map((d) => (
                 <option key={d.id} value={d.id}>
                   {statuses[d.id]?.connected ? '● ' : '○ '}
@@ -751,145 +786,164 @@ export function LogsView({
               ))}
             </select>
 
-            {invalidDateRange && (
-              <span className="badge badge-danger">开始日期不能晚于结束日期</span>
-            )}
             {querying && (
               <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>查询中...</span>
             )}
           </div>
+
+          <div className="toolbar-row" style={{ gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="archive-pill-btn"
+              onClick={openArchiveOverview}
+              title="点击查看各考勤机在本地累计库中的条数与日期覆盖范围"
+            >
+              <Database size={12} />
+              <span>累计库 {logsData.archiveTotal || 0}</span>
+              <Info size={11} />
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy}
+              title="导入历史或其它校区的 ZKTime .ABT / .TXT 考勤文件并去重合并到本地库"
+              onClick={handleImportABT}
+            >
+              <Upload size={13} /> 导入 .ABT
+            </button>
+          </div>
         </div>
 
-        {/* Row 3: 紧凑单行状态摘要（各设备当前区间命中数 + 更新时间） */}
-        <div className="logs-control-footer">
-          <div className="toolbar-row" style={{ gap: 6, minWidth: 0 }}>
-            {logsData.summaries && logsData.summaries.length > 0 ? (
-              logsData.summaries.map((s) => (
-                <button
-                  key={s.deviceId}
-                  type="button"
-                  className={`badge ${s.error ? 'badge-danger' : 'badge-ok'} diff-chip-btn`}
-                  title={
-                    s.error ||
-                    `${s.deviceName} · 点击仅筛选此考勤机（再次点击恢复全部）`
+        {/* Row 2: 搜索与二次筛选工具栏 */}
+        <div className="logs-control-row">
+          <div className="toolbar-row" style={{ flex: 1 }}>
+            <div className="search-box">
+              <Search size={14} />
+              <input
+                data-view-search="true"
+                className="input"
+                placeholder="搜索工号 / 姓名 / 日期..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+
+            {deptOptions.length > 0 && (
+              <select
+                className="select"
+                aria-label="按部门筛选"
+                value={filterDept}
+                onChange={(e) => setFilterDept(e.target.value)}
+              >
+                <option value="">全部部门</option>
+                {deptOptions.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {abnormalCount > 0 && (
+              <button
+                type="button"
+                className={`abnormal-alert-pill ${viewMode === 'summary' && onlyAbnormal ? 'active' : ''}`}
+                aria-pressed={viewMode === 'summary' && onlyAbnormal}
+                title={
+                  viewMode === 'summary' && onlyAbnormal
+                    ? '点击查看全部打卡汇总'
+                    : '点击一键切换「仅看单次打卡异常」'
+                }
+                onClick={() => {
+                  if (viewMode !== 'summary') {
+                    changeViewMode('summary');
+                    setOnlyAbnormal(true);
+                  } else {
+                    setOnlyAbnormal((v) => !v);
                   }
-                  onClick={() =>
-                    setFilterDeviceId((cur) => (cur === s.deviceId ? '' : s.deviceId))
-                  }
-                >
-                  {shortDeviceName(s.deviceName)}: {s.error ? `失败 (${s.error})` : `${s.count} 条`}
-                </button>
-              ))
-            ) : (
-              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                当前查询区间暂无本地记录，可点击上方「拉取考勤」从已连接设备增量拉取并合并入库
+                }}
+              >
+                <AlertTriangle size={12} />
+                <span>{abnormalCount} 条单次打卡异常</span>
+              </button>
+            )}
+
+            {viewMode === 'raw' && (
+              <select
+                className="select"
+                aria-label="按验证方式筛选"
+                value={filterVerify}
+                onChange={(e) => setFilterVerify(e.target.value)}
+              >
+                <option value="">全部验证方式</option>
+                <option value="人脸">人脸</option>
+                <option value="指纹">指纹</option>
+                <option value="刷卡">刷卡</option>
+                <option value="密码">密码</option>
+              </select>
+            )}
+
+            {isNarrowed && (
+              <span
+                className="badge badge-info"
+                title="导出按钮将精确导出当前搜索/筛选后的查询结果"
+              >
+                <Filter size={10} /> 已筛选
               </span>
             )}
-          </div>
 
-          {logsData.pulledAt && (
-            <span
-              style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}
-              title={`本地累计库最近更新时间：${logsData.pulledAt}`}
-            >
-              库更新于 {logsData.pulledAt.slice(5)}
+            {hasSecondaryFilter && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={clearSecondaryFilters}
+                title="清空搜索与筛选条件"
+              >
+                <RotateCcw size={12} /> 重置
+              </button>
+            )}
+
+            <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-muted)' }}>
+              {viewMode === 'summary' ? (
+                <>
+                  显示 <strong style={{ color: 'var(--text-primary)' }}>{filteredSummary.length}</strong> 条日汇总
+                  <span>（{queriedRecords.length} 条流水）</span>
+                </>
+              ) : (
+                <>
+                  显示 <strong style={{ color: 'var(--text-primary)' }}>{filteredRaw.length}</strong> / {logsData.total || 0} 条流水
+                </>
+              )}
+              {logsData.pulledAt && (
+                <span style={{ marginLeft: 8 }} title={`本地累计库最近更新时间：${logsData.pulledAt}`}>
+                  · 更新于 {logsData.pulledAt.slice(5, 16)}
+                </span>
+              )}
             </span>
-          )}
-        </div>
-      </div>
-
-      {/* 视图切换与二次筛选工具栏 */}
-      <div className="toolbar-row">
-        <div className="segmented" role="group" aria-label="视图模式">
-          <button
-            type="button"
-            className={viewMode === 'raw' ? 'active' : ''}
-            onClick={() => setViewMode('raw')}
-          >
-            原始打卡流水 ({logsData.total || 0})
-          </button>
-          <button
-            type="button"
-            className={viewMode === 'summary' ? 'active' : ''}
-            onClick={() => setViewMode('summary')}
-          >
-            每日首末打卡 ({(logsData.dailySummary || []).length})
-          </button>
+          </div>
         </div>
 
-        <div className="search-box">
-          <Search size={14} />
-          <input
-            className="input"
-            placeholder="搜索工号 / 姓名 / 日期..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
-
-        {deptOptions.length > 0 && (
-          <select
-            className="select"
-            aria-label="按部门筛选"
-            value={filterDept}
-            onChange={(e) => setFilterDept(e.target.value)}
-          >
-            <option value="">全部部门</option>
-            {deptOptions.map((d) => (
-              <option key={d} value={d}>
-                {d}
-              </option>
-            ))}
-          </select>
+        {/* Footer: 仅在日期非法、拉取异常或当前区间为空时显示 */}
+        {showControlFooter && (
+          <div className="logs-control-footer">
+            <div className="toolbar-row" style={{ gap: 6, minWidth: 0 }}>
+              {invalidDateRange && (
+                <span className="badge badge-danger">开始日期不能晚于结束日期</span>
+              )}
+              {errorSummaries.map((s) => (
+                <span key={s.deviceId} className="badge badge-danger" title={s.error}>
+                  {shortDeviceName(s.deviceName)}: 失败 ({s.error})
+                </span>
+              ))}
+              {!invalidDateRange && errorSummaries.length === 0 && (
+                <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                  当前查询区间暂无本地记录，可点击右上角「拉取考勤」从已连接设备增量拉取并合并入库
+                </span>
+              )}
+            </div>
+          </div>
         )}
-
-        {viewMode === 'summary' ? (
-          <label className="check-item">
-            <input
-              type="checkbox"
-              checked={onlyAbnormal}
-              onChange={(e) => setOnlyAbnormal(e.target.checked)}
-            />
-            仅看单次打卡/异常 ({abnormalCount})
-          </label>
-        ) : (
-          <select
-            className="select"
-            aria-label="按验证方式筛选"
-            value={filterVerify}
-            onChange={(e) => setFilterVerify(e.target.value)}
-          >
-            <option value="">全部验证方式</option>
-            <option value="人脸">人脸</option>
-            <option value="指纹">指纹</option>
-            <option value="刷卡">刷卡</option>
-            <option value="密码">密码</option>
-          </select>
-        )}
-
-        {hasSecondaryFilter && (
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={clearSecondaryFilters}
-            title="清空搜索与筛选条件"
-          >
-            <RotateCcw size={12} /> 重置筛选
-          </button>
-        )}
-
-        <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-muted)' }}>
-          {viewMode === 'summary' ? (
-            <>
-              显示 <strong style={{ color: 'var(--text-primary)' }}>{filteredSummary.length}</strong> 条日汇总
-              <span style={{ marginLeft: 6 }}>（对应 {queriedRecords.length} 条流水，点击行可看明细）</span>
-            </>
-          ) : (
-            <>
-              显示 <strong style={{ color: 'var(--text-primary)' }}>{filteredRaw.length}</strong> / {logsData.total || 0} 条流水
-            </>
-          )}
-        </span>
       </div>
 
       {/* 数据表格区域 */}
@@ -953,8 +1007,8 @@ export function LogsView({
                               <AlertTriangle size={11} /> {row.abnormalNote}
                             </span>
                           ) : (
-                            <span className="badge badge-ok">
-                              <CheckCircle2 size={11} /> 正常
+                            <span className="status-plain ok">
+                              <span className="status-plain-dot" /> 正常
                             </span>
                           )}
                         </td>
@@ -1027,18 +1081,8 @@ export function LogsView({
                     )}
                     <td className="mono cell-nowrap">{r.timestamp}</td>
                     <td className="cell-nowrap">{r.deviceName}</td>
-                    <td className="cell-nowrap">
-                      <span
-                        className={`badge ${
-                          r.verifyMode === 15
-                            ? 'badge-accent'
-                            : r.verifyMode === 1
-                              ? 'badge-ok'
-                              : 'badge-neutral'
-                        }`}
-                      >
-                        {r.verifyLabel}
-                      </span>
+                    <td className="cell-nowrap" style={{ color: 'var(--text-secondary)' }}>
+                      {r.verifyLabel}
                     </td>
                     <td className="cell-nowrap">{r.inOutLabel}</td>
                   </tr>
