@@ -161,6 +161,7 @@ func New(dataDir string) (*Store, error) {
 		s.snapshotsPath(),
 		s.statusesPath(),
 		s.archiveLogsPath(),
+		s.archiveLogsPath() + ".bak",
 		s.opLogsPath(),
 		s.profilesPath(),
 	} {
@@ -246,6 +247,14 @@ func writeJSONDurable(path string, v any) error {
 		_ = os.WriteFile(path+".bak", prev, 0o600)
 	}
 	return writeJSONAtomic(path, v)
+}
+
+// writeJSONCompactDurable keeps a rolling .bak copy of the previous valid file before compact atomic rename.
+func writeJSONCompactDurable(path string, v any) error {
+	if prev, err := os.ReadFile(path); err == nil && len(prev) > 2 && json.Valid(prev) {
+		_ = os.WriteFile(path+".bak", prev, 0o600)
+	}
+	return writeJSONCompactAtomic(path, v)
 }
 
 func readJSON(path string, dst any) error {
@@ -779,20 +788,45 @@ func attendanceKey(r models.AttendanceRecord) string {
 	return r.DeviceID + "|" + r.PIN + "|" + r.Timestamp
 }
 
-func (s *Store) loadArchiveLocked() attendanceArchiveFile {
+func (s *Store) loadArchiveStrictLocked() (attendanceArchiveFile, error) {
 	path := s.archiveLogsPath()
 	stamp, ok := statFileStamp(path)
 	if s.archiveLoaded && ok && stamp == s.archiveStamp {
-		return s.archiveCache
+		return s.archiveCache, nil
 	}
 	var cur attendanceArchiveFile
-	if err := readJSON(path, &cur); err == nil && ok {
+	readErr := readJSON(path, &cur)
+	if readErr == nil && ok {
 		s.archiveCache = cur
 		s.archiveStamp = stamp
 		s.archiveSorted = isArchiveSortedDesc(cur.Records)
 		s.archiveLoaded = true
-		return cur
+		return cur, nil
 	}
+	if !ok {
+		if _, stErr := os.Stat(path); os.IsNotExist(stErr) {
+			var bak attendanceArchiveFile
+			if bakErr := readJSON(path+".bak", &bak); bakErr == nil {
+				s.archiveLoaded = false
+				return bak, nil
+			} else if !os.IsNotExist(bakErr) {
+				return attendanceArchiveFile{}, fmt.Errorf("本地累计考勤库备份文件损坏 (%s.bak): %w", filepath.Base(path), bakErr)
+			}
+			return attendanceArchiveFile{}, nil
+		}
+	}
+	// Primary file exists but failed to parse: attempt automatic recovery from .bak.
+	var bak attendanceArchiveFile
+	if bakErr := readJSON(path+".bak", &bak); bakErr == nil {
+		_ = os.Rename(path, fmt.Sprintf("%s.corrupt-%s", path, time.Now().Format("20060102_150405")))
+		s.archiveLoaded = false
+		return bak, nil
+	}
+	return attendanceArchiveFile{}, fmt.Errorf("本地累计考勤库文件损坏且无可用备份 (%s): %w", filepath.Base(path), readErr)
+}
+
+func (s *Store) loadArchiveLocked() attendanceArchiveFile {
+	cur, _ := s.loadArchiveStrictLocked()
 	return cur
 }
 
@@ -831,7 +865,10 @@ func (s *Store) MergeAttendanceArchive(incoming []models.AttendanceRecord) (int,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cur := s.loadArchiveLocked()
+	cur, err := s.loadArchiveStrictLocked()
+	if err != nil {
+		return 0, 0, err
+	}
 
 	byKey := make(map[string]models.AttendanceRecord, len(cur.Records)+len(incoming))
 	for _, r := range cur.Records {
@@ -865,7 +902,7 @@ func (s *Store) MergeAttendanceArchive(incoming []models.AttendanceRecord) (int,
 
 	cur.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 	cur.Records = merged
-	if err := writeJSONCompactAtomic(s.archiveLogsPath(), cur); err != nil {
+	if err := writeJSONCompactDurable(s.archiveLogsPath(), cur); err != nil {
 		return 0, 0, err
 	}
 	s.saveArchiveCacheLocked(cur, true)
@@ -1115,7 +1152,10 @@ func (s *Store) PruneAttendanceArchive(beforeDate, deviceID string) (models.Prun
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cur := s.loadArchiveLocked()
+	cur, err := s.loadArchiveStrictLocked()
+	if err != nil {
+		return models.PruneArchiveResponse{}, err
+	}
 
 	removed := make([]models.AttendanceRecord, 0)
 	kept := make([]models.AttendanceRecord, 0, len(cur.Records))
@@ -1155,7 +1195,7 @@ func (s *Store) PruneAttendanceArchive(beforeDate, deviceID string) (models.Prun
 
 	cur.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 	cur.Records = kept
-	if err := writeJSONCompactAtomic(s.archiveLogsPath(), cur); err != nil {
+	if err := writeJSONCompactDurable(s.archiveLogsPath(), cur); err != nil {
 		return resp, fmt.Errorf("写入清理后的本地累计库失败: %w", err)
 	}
 	s.saveArchiveCacheLocked(cur, isArchiveSortedDesc(kept))
@@ -1329,6 +1369,9 @@ func (s *Store) SaveProfile(p models.UserProfile) error {
 	if p.PIN == "" {
 		return nil
 	}
+	if err := ValidatePIN(p.PIN); err != nil {
+		return err
+	}
 	path := s.profilesPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1349,6 +1392,14 @@ func (s *Store) SaveProfile(p models.UserProfile) error {
 }
 
 func (s *Store) MergeProfiles(items []models.UserProfile) (int, error) {
+	for _, it := range items {
+		if it.PIN == "" {
+			continue
+		}
+		if err := ValidatePIN(it.PIN); err != nil {
+			return 0, err
+		}
+	}
 	path := s.profilesPath()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1405,11 +1456,11 @@ func (s *Store) MergeProfiles(items []models.UserProfile) (int, error) {
 		}
 		if changed {
 			mf.UpdatedAt = now
-			if err := writeJSONDurable(s.MasterUsersPath(), mf); err == nil {
-				s.saveMasterCacheLocked(mf)
-			} else {
+			if err := writeJSONDurable(s.MasterUsersPath(), mf); err != nil {
 				s.masterLoaded = false
+				return count, fmt.Errorf("同步部门档案到人员主库失败: %w", err)
 			}
+			s.saveMasterCacheLocked(mf)
 		}
 	}
 	return count, nil
@@ -1501,8 +1552,8 @@ func (s *Store) LoadMasterUsers() (map[string]models.MasterUser, string) {
 
 // SaveMasterUser atomically upserts a single user in master_users.json (fsync + rolling .bak).
 func (s *Store) SaveMasterUser(u models.MasterUser) error {
-	if u.PIN == "" {
-		return fmt.Errorf("工号不能为空")
+	if err := ValidatePIN(u.PIN); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1553,6 +1604,9 @@ func (s *Store) SaveMasterUsersMap(users map[string]models.MasterUser) error {
 		if pin == "" {
 			continue
 		}
+		if err := ValidatePIN(pin); err != nil {
+			return err
+		}
 		u.PIN = pin
 		if u.WorkStatus == "" {
 			u.WorkStatus = "active"
@@ -1576,8 +1630,8 @@ func (s *Store) SaveMasterUsersMap(users map[string]models.MasterUser) error {
 
 // DeleteMasterUser removes a user from master_users.json after saving a timestamped backup.
 func (s *Store) DeleteMasterUser(pin string) (string, error) {
-	if pin == "" {
-		return "", fmt.Errorf("工号不能为空")
+	if err := ValidatePIN(pin); err != nil {
+		return "", err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1587,8 +1641,10 @@ func (s *Store) DeleteMasterUser(pin string) (string, error) {
 	if !exists {
 		return "", nil
 	}
-	backupPath := filepath.Join(s.BackupsDir(), fmt.Sprintf("%s_delete_master_%s.json", time.Now().Format("20060102_150405"), pin))
-	_ = writeJSONAtomic(backupPath, old)
+	backupPath := filepath.Join(s.BackupsDir(), fmt.Sprintf("%s_delete_master_%s.json", time.Now().Format("20060102_150405"), sanitizeBackupLabel(pin)))
+	if err := writeJSONAtomic(backupPath, old); err != nil {
+		return "", fmt.Errorf("删除前自动备份失败，已中止删除: %w", err)
+	}
 
 	delete(f.Users, pin)
 	f.Version = 1
@@ -1622,6 +1678,11 @@ func (s *Store) ImportMasterUsersBackup(srcPath string) (int, string, error) {
 	if len(incoming.Users) == 0 {
 		return 0, "", fmt.Errorf("备份文件中没有人员数据")
 	}
+	for pin := range incoming.Users {
+		if err := ValidatePIN(pin); err != nil {
+			return 0, "", fmt.Errorf("备份文件包含非法工号: %w", err)
+		}
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1630,7 +1691,9 @@ func (s *Store) ImportMasterUsersBackup(srcPath string) (int, string, error) {
 	preBackup := ""
 	if len(cur.Users) > 0 {
 		preBackup = filepath.Join(s.BackupsDir(), fmt.Sprintf("%s_pre_restore_master.json", time.Now().Format("20060102_150405")))
-		_ = writeJSONAtomic(preBackup, cur)
+		if err := writeJSONAtomic(preBackup, cur); err != nil {
+			return 0, "", fmt.Errorf("恢复前自动备份失败，已中止导入: %w", err)
+		}
 	}
 
 	incoming.Version = 1

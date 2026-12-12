@@ -585,9 +585,14 @@ func (s *ZKService) ImportABTFile(path string) (models.PullLogsResponse, error) 
 	allDevs, _ := s.store.LoadDevices()
 	devBySensor := make(map[string]models.DeviceConfig, len(allDevs))
 	for _, d := range allDevs {
-		if d.SensorID != "" {
-			devBySensor[d.SensorID] = d
+		sid := strings.TrimSpace(d.SensorID)
+		if sid == "" {
+			continue
 		}
+		if prev, dup := devBySensor[sid]; dup {
+			return models.PullLogsResponse{}, fmt.Errorf("存在重复的导出设备编号 SensorID=%s（%s 与 %s），请先在设备配置中修正后再导入", sid, prev.Name, d.Name)
+		}
+		devBySensor[sid] = d
 	}
 
 	records, err := exporter.ParseABTFile(path, devBySensor)

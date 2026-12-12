@@ -36,16 +36,23 @@ type DeviceStatus struct {
 }
 
 // DeviceUser represents one user record on a specific device.
+type FingerprintDigest struct {
+	FingerID int    `json:"fingerId"`
+	Flag     int    `json:"flag"`
+	Digest   string `json:"digest"`
+}
+
 type DeviceUser struct {
-	PIN       string `json:"pin"`
-	Name      string `json:"name"`
-	Password  string `json:"password"`
-	Privilege int    `json:"privilege"`
-	Enabled   bool   `json:"enabled"`
-	Card      string `json:"card"`
-	HasFace   bool   `json:"hasFace"`
-	FPIndices []int  `json:"fpIndices"`
-	FPCount   int    `json:"fpCount"`
+	PIN       string              `json:"pin"`
+	Name      string              `json:"name"`
+	Password  string              `json:"password"`
+	Privilege int                 `json:"privilege"`
+	Enabled   bool                `json:"enabled"`
+	Card      string              `json:"card"`
+	HasFace   bool                `json:"hasFace"`
+	FPIndices []int               `json:"fpIndices"`
+	FPCount   int                 `json:"fpCount"`
+	FPDigests []FingerprintDigest `json:"fpDigests,omitempty"`
 }
 
 // DeviceUserSnapshot stores cached users for one device.
@@ -80,15 +87,16 @@ type MasterUser struct {
 
 // MatrixCell is a user's state on one specific device compared against the local master DB.
 type MatrixCell struct {
-	Present     bool     `json:"present"`
-	Name        string   `json:"name"`
-	Privilege   int      `json:"privilege"`
-	Enabled     bool     `json:"enabled"`
-	Card        string   `json:"card"`
-	HasFace     bool     `json:"hasFace"`
-	FPCount     int      `json:"fpCount"`
-	SyncStatus  string   `json:"syncStatus"` // "synced" | "not_assigned" | "need_push" | "need_pull" | "both" | "resigned_present" | "no_snapshot"
-	DiffDetails []string `json:"diffDetails,omitempty"`
+	Present     bool                `json:"present"`
+	Name        string              `json:"name"`
+	Privilege   int                 `json:"privilege"`
+	Enabled     bool                `json:"enabled"`
+	Card        string              `json:"card"`
+	HasFace     bool                `json:"hasFace"`
+	FPCount     int                 `json:"fpCount"`
+	FPDigests   []FingerprintDigest `json:"fpDigests,omitempty"`
+	SyncStatus  string              `json:"syncStatus"` // "synced" | "not_assigned" | "need_push" | "need_pull" | "both" | "resigned_present" | "no_snapshot"
+	DiffDetails []string            `json:"diffDetails,omitempty"`
 }
 
 // MergedUserRow aggregates one employee's local master record alongside per-device states.
@@ -188,6 +196,7 @@ type PullToMasterResponse struct {
 	FPsAbsorbed    int      `json:"fpsAbsorbed"`
 	FacesAbsorbed  int      `json:"facesAbsorbed"`
 	BackupPath     string   `json:"backupPath"`
+	MissingPINs    []string `json:"missingPins,omitempty"`
 	Errors         []string `json:"errors,omitempty"`
 }
 
@@ -288,6 +297,7 @@ type SyncUsersResponse struct {
 	RequestedPINs  int                `json:"requestedPins"`
 	ReadBundles    int                `json:"readBundles"`
 	BackupPath     string             `json:"backupPath"`
+	MissingPINs    []string           `json:"missingPins,omitempty"`
 	Results        []SyncDeviceResult `json:"results"`
 }
 

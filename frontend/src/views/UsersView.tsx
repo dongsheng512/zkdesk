@@ -709,9 +709,13 @@ export function UsersView({
         okDevs === totalDevs ? 'success' : 'info',
         `上传完成：${res.readBundles} 人 → ${okDevs}/${totalDevs} 台考勤机成功`
       );
-      const refreshed = await ZK.RefreshUsers(targetIds, true);
-      onMatrixChange(refreshed);
       setSelectedPins([]);
+      try {
+        const refreshed = await ZK.RefreshUsers(targetIds, true);
+        onMatrixChange(refreshed);
+      } catch (refreshErr: any) {
+        onNotify('info', `上传已完成，但刷新考勤机名单失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `上传失败：${err?.message || err}`);
     } finally {
@@ -773,13 +777,17 @@ export function UsersView({
       });
       setPullModal((cur) => (cur ? { ...cur, result: res } : null));
       onAuditChanged();
-      const refreshed = await ZK.RefreshUsers(pullModal.sourceDeviceIds, true);
-      onMatrixChange(refreshed);
       setSelectedPins([]);
       onNotify(
         (res.errors || []).length === 0 ? 'success' : 'info',
         `已从 ${pullModal.sourceDeviceIds.length} 台考勤机拉取到本地主库：处理 ${res.totalProcessed} 人（新增 ${res.created} · 更新 ${res.updated} · 指纹 ${res.fpsAbsorbed} 枚 · 人脸 ${res.facesAbsorbed} 张）`
       );
+      try {
+        const refreshed = await ZK.RefreshUsers(pullModal.sourceDeviceIds, true);
+        onMatrixChange(refreshed);
+      } catch (refreshErr: any) {
+        onNotify('info', `拉取已完成，但刷新考勤机名单失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `拉取到本地主库失败：${err?.message || err}`);
     } finally {
@@ -852,8 +860,12 @@ export function UsersView({
       } else {
         setDeleteDevModal((cur) => (cur ? { ...cur, result: list } : null));
       }
-      const refreshed = await ZK.RefreshUsers(targetIds, true);
-      onMatrixChange(refreshed);
+      try {
+        const refreshed = await ZK.RefreshUsers(targetIds, true);
+        onMatrixChange(refreshed);
+      } catch (refreshErr: any) {
+        onNotify('info', `移除操作已完成，但刷新考勤机名单失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `移除失败：${err?.message || err}`);
     } finally {
@@ -887,14 +899,23 @@ export function UsersView({
         deviceIds: [clearBioConfirm.device.id],
       });
       onAuditChanged();
-      onNotify(
-        res?.[0]?.ok ? 'success' : 'info',
-        `已清空工号 ${clearBioConfirm.pin} 在 ${shortDeviceName(clearBioConfirm.device.name)} 上的${clearBioConfirm.label}`
-      );
+      const ok = Boolean(res?.[0]?.ok);
+      if (ok) {
+        onNotify(
+          'success',
+          `已清空工号 ${clearBioConfirm.pin} 在 ${shortDeviceName(clearBioConfirm.device.name)} 上的${clearBioConfirm.label}`
+        );
+      } else {
+        onNotify('error', `清理失败：${res?.[0]?.error || '设备未确认清理'}`);
+      }
       const devId = clearBioConfirm.device.id;
       setClearBioConfirm(null);
-      const refreshed = await ZK.RefreshUsers([devId], true);
-      onMatrixChange(refreshed);
+      try {
+        const refreshed = await ZK.RefreshUsers([devId], true);
+        onMatrixChange(refreshed);
+      } catch (refreshErr: any) {
+        onNotify('info', `清理操作已完成，但刷新考勤机名单失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `清理失败：${err?.message || err}`);
     } finally {

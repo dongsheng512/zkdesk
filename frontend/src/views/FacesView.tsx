@@ -258,8 +258,12 @@ export function FacesView({
         res.successAll === res.totalFiles ? 'success' : 'info',
         `文件夹批量上传完成：${res.successAll} / ${res.totalFiles} 张全部成功`
       );
-      await ZK.RefreshUsers(activeBatchTargets, false);
-      await onReloadGallery();
+      try {
+        await ZK.RefreshUsers(activeBatchTargets, false);
+        await onReloadGallery();
+      } catch (refreshErr: any) {
+        onNotify('info', `批量上传已完成，但刷新考勤机状态失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `批量上传失败：${err?.message || err}`);
     } finally {
@@ -461,10 +465,14 @@ export function FacesView({
       } else {
         onNotify('success', `已将 ${okTotal} 名员工人脸同步到 ${targets.length} 台设备`);
       }
-      await ZK.RefreshUsers(targets, false);
-      await onReloadGallery();
       onAuditChanged();
       setSelectedPins([]);
+      try {
+        await ZK.RefreshUsers(targets, false);
+        await onReloadGallery();
+      } catch (refreshErr: any) {
+        onNotify('info', `同步人脸已完成，但刷新考勤机状态失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `同步人脸失败：${err?.message || err}`);
     } finally {
@@ -529,14 +537,18 @@ export function FacesView({
         onNotify('success', `工号 ${uploadPin.trim()} 人脸已上传并注册到 ${okCnt} 台考勤机`);
         setUploadOpen(false);
       }
-      await ZK.RefreshUsers(activeTargets, false);
       setPhotoUrls((prev) => {
         const next = { ...prev };
         delete next[uploadPin.trim()];
         return next;
       });
-      await onReloadGallery();
       onAuditChanged();
+      try {
+        await ZK.RefreshUsers(activeTargets, false);
+        await onReloadGallery();
+      } catch (refreshErr: any) {
+        onNotify('info', `上传人脸已完成，但刷新考勤机状态失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `上传失败：${err?.message || err}`);
     } finally {
@@ -558,21 +570,34 @@ export function FacesView({
       const errMsgs: string[] = [];
       for (const item of items) {
         try {
-          await ZK.DeleteFacePhoto(item.pin, devs);
-          okTotal++;
+          const res = (await ZK.DeleteFacePhoto(item.pin, devs)) || [];
+          const failed = res.filter((r) => !r.ok);
+          if (res.length > 0 && failed.length === 0) {
+            okTotal++;
+          } else {
+            const detail =
+              failed.length > 0
+                ? failed.map((f) => `${f.deviceName}:${f.error || '删除失败'}`).join('、')
+                : '未返回设备结果';
+            errMsgs.push(`工号${item.pin}(${detail})`);
+          }
         } catch (e: any) {
           errMsgs.push(`工号${item.pin}:${e?.message || e}`);
         }
       }
       if (errMsgs.length > 0) {
-        onNotify('error', `删除人脸部分失败（成功 ${okTotal}/${items.length} 人）：${errMsgs.slice(0, 3).join('；')}`);
+        onNotify('error', `删除人脸部分或全部失败（成功 ${okTotal}/${items.length} 人）：${errMsgs.slice(0, 3).join('；')}`);
       } else {
         onNotify('success', `已从所选设备删除 ${okTotal} 名员工的人脸`);
       }
-      await ZK.RefreshUsers(devs, false);
-      await onReloadGallery();
       onAuditChanged();
       setSelectedPins([]);
+      try {
+        await ZK.RefreshUsers(devs, false);
+        await onReloadGallery();
+      } catch (refreshErr: any) {
+        onNotify('info', `删除操作已完成，但刷新考勤机状态失败，请稍后手动刷新：${refreshErr?.message || refreshErr}`);
+      }
     } catch (err: any) {
       onNotify('error', `删除人脸失败：${err?.message || err}`);
     } finally {

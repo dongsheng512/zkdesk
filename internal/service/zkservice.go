@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -166,9 +167,24 @@ func (s *ZKService) SaveDevice(dev models.DeviceConfig) ([]models.DeviceConfig, 
 	if dev.MachineNumber <= 0 {
 		dev.MachineNumber = 1
 	}
+	dev.SensorID = strings.TrimSpace(dev.SensorID)
+	if dev.SensorID != "" {
+		n, err := strconv.Atoi(dev.SensorID)
+		if err != nil || n <= 0 {
+			return nil, errors.New("导出设备编号 (SensorID) 必须为正整数")
+		}
+		dev.SensorID = strconv.Itoa(n)
+	}
 	list, err := s.store.LoadDevices()
 	if err != nil {
 		return nil, err
+	}
+	if dev.SensorID != "" {
+		for _, other := range list {
+			if other.ID != dev.ID && strings.TrimSpace(other.SensorID) == dev.SensorID {
+				return nil, fmt.Errorf("导出设备编号 (SensorID=%s) 已被考勤机「%s」使用，请保持唯一", dev.SensorID, other.Name)
+			}
+		}
 	}
 	var prevDev *models.DeviceConfig
 	updated := false

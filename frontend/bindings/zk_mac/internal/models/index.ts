@@ -17,6 +17,7 @@ export type {
     DownloadFacesResponse,
     ExportLogsRequest,
     FacePhotoItem,
+    FingerprintDigest,
     ImportProfilesResponse,
     MasterBackupResponse,
     MatrixCell,

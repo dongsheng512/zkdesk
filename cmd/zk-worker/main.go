@@ -4,7 +4,9 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -838,13 +840,23 @@ func (w *Worker) handleListUsers(p map[string]any) (any, error) {
 	defer w.release(h, persist)
 
 	facePINs := h.listFacePhotoPINs(mn)
-	if r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn)); err == nil {
-		_ = r.Clear()
+	r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn))
+	if err != nil {
+		return nil, fmt.Errorf("读取人员索引失败: %w", err)
+	}
+	okUID := boolVal(r)
+	_ = r.Clear()
+	if !okUID {
+		if code := h.getLastError(); code != 0 && code != -1 {
+			return nil, fmt.Errorf("读取考勤机人员列表失败 (SDK错误码=%d)", code)
+		}
 	}
 	if includeFP {
-		if r, err := invokeExact(h.disp, "ReadAllTemplate", vI4(mn)); err == nil {
-			_ = r.Clear()
+		rFP, err := invokeExact(h.disp, "ReadAllTemplate", vI4(mn))
+		if err != nil {
+			return nil, fmt.Errorf("读取指纹模板缓存失败: %w", err)
 		}
+		_ = rFP.Clear()
 	}
 
 	users := make([]map[string]any, 0)
@@ -858,7 +870,7 @@ func (w *Worker) handleListUsers(p map[string]any) (any, error) {
 			_ = readAndFreeBSTR(&pinPtr)
 			_ = readAndFreeBSTR(&namePtr)
 			_ = readAndFreeBSTR(&pwdPtr)
-			break
+			return nil, fmt.Errorf("读取考勤机人员信息中断: %w", err)
 		}
 		more := boolVal(r)
 		_ = r.Clear()
@@ -873,10 +885,17 @@ func (w *Worker) handleListUsers(p map[string]any) (any, error) {
 		}
 		card := h.getStrCardNumber()
 		fpIndices := make([]int, 0)
+		fpDigests := make([]map[string]any, 0)
 		if includeFP {
 			for fid := int32(0); fid < 10; fid++ {
-				if _, _, ok := h.getUserTmpExStr(mn, pin, fid); ok {
+				if flag, tpl, ok := h.getUserTmpExStr(mn, pin, fid); ok {
 					fpIndices = append(fpIndices, int(fid))
+					sum := sha256.Sum256([]byte(strings.TrimSpace(tpl)))
+					fpDigests = append(fpDigests, map[string]any{
+						"finger_id": int(fid),
+						"flag":      int(flag),
+						"digest":    hex.EncodeToString(sum[:]),
+					})
 				}
 			}
 		}
@@ -890,6 +909,7 @@ func (w *Worker) handleListUsers(p map[string]any) (any, error) {
 			"has_face":   facePINs[pin],
 			"fp_indices": fpIndices,
 			"fp_count":   len(fpIndices),
+			"fp_digests": fpDigests,
 		})
 	}
 
@@ -1048,6 +1068,7 @@ func (w *Worker) handleClearUserBiometric(p map[string]any) (any, error) {
 	switch target {
 	case "fingerprints":
 		cleared := 0
+		invokeErrs := 0
 		for fid := int32(0); fid < 10; fid++ {
 			vPin, pPin := vBSTR(pin)
 			if r, err := invokeExact(h.disp, "SSR_DeleteEnrollData", vI4(mn), vPin, vI4(fid)); err == nil {
@@ -1055,8 +1076,13 @@ func (w *Worker) handleClearUserBiometric(p map[string]any) (any, error) {
 					cleared++
 				}
 				_ = r.Clear()
+			} else {
+				invokeErrs++
 			}
 			_ = ole.SysFreeString(pPin)
+		}
+		if cleared == 0 && invokeErrs > 0 {
+			return nil, fmt.Errorf("清空指纹失败 (SDK调用异常 %d 次, 错误码=%d)", invokeErrs, h.getLastError())
 		}
 		h.refreshData(mn)
 		return map[string]any{"pin": pin, "target": target, "cleared": cleared}, nil
@@ -1084,18 +1110,25 @@ func (w *Worker) handleClearUserBiometric(p map[string]any) (any, error) {
 		h.refreshData(mn)
 		return map[string]any{"pin": pin, "target": target, "ok": true}, nil
 	case "face":
+		okPhoto := false
 		vPhoto, pPhoto := vBSTR(pin + ".jpg")
 		if r, err := invokeExact(h.disp, "DeleteUserPhoto", vI4(mn), vPhoto); err == nil {
+			okPhoto = boolVal(r)
 			_ = r.Clear()
 		}
 		_ = ole.SysFreeString(pPhoto)
+		okFace := false
 		vPin, pPin := vBSTR(pin)
 		if r, err := invokeExact(h.disp, "DelUserFace", vI4(mn), vPin, vI4(50)); err == nil {
+			okFace = boolVal(r)
 			_ = r.Clear()
 		}
 		_ = ole.SysFreeString(pPin)
+		if !okPhoto && !okFace {
+			return nil, fmt.Errorf("清空设备人脸失败 (SDK错误码=%d)", h.getLastError())
+		}
 		h.refreshData(mn)
-		return map[string]any{"pin": pin, "target": target, "ok": true}, nil
+		return map[string]any{"pin": pin, "target": target, "ok": true, "deleted_photo": okPhoto, "deleted_face": okFace}, nil
 	default:
 		return nil, fmt.Errorf("不支持的清理类型: %s", target)
 	}
@@ -1200,20 +1233,33 @@ func (w *Worker) handleDeleteFacePhoto(p map[string]any) (any, error) {
 	defer h.enableDevice(mn, true)
 
 	okPhoto := false
+	var errPhoto error
 	vPhoto, pPhoto := vBSTR(pin + ".jpg")
 	if r, err := invokeExact(h.disp, "DeleteUserPhoto", vI4(mn), vPhoto); err == nil {
 		okPhoto = boolVal(r)
 		_ = r.Clear()
+	} else {
+		errPhoto = err
 	}
 	_ = ole.SysFreeString(pPhoto)
 
 	okFace := false
+	var errFace error
 	vPin, pPin := vBSTR(pin)
 	if r, err := invokeExact(h.disp, "DelUserFace", vI4(mn), vPin, vI4(50)); err == nil {
 		okFace = boolVal(r)
 		_ = r.Clear()
+	} else {
+		errFace = err
 	}
 	_ = ole.SysFreeString(pPin)
+
+	if !okPhoto && !okFace {
+		if errPhoto != nil || errFace != nil {
+			return nil, fmt.Errorf("删除设备人脸失败 (photo=%v, face=%v, SDK错误码=%d)", errPhoto, errFace, h.getLastError())
+		}
+		return nil, fmt.Errorf("删除设备人脸失败 (SDK错误码=%d)", h.getLastError())
+	}
 
 	h.refreshData(mn)
 	return map[string]any{"pin": pin, "deleted_photo": okPhoto, "deleted_face": okFace}, nil
@@ -1240,16 +1286,27 @@ func (w *Worker) handleReadUserBundle(reqID string, p map[string]any) (any, erro
 	if wantFace {
 		facePINs = h.listFacePhotoPINs(mn)
 	}
-	if r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn)); err == nil {
-		_ = r.Clear()
+	r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn))
+	if err != nil {
+		return nil, fmt.Errorf("读取源设备人员索引失败: %w", err)
+	}
+	okUID := boolVal(r)
+	_ = r.Clear()
+	if !okUID {
+		if code := h.getLastError(); code != 0 && code != -1 {
+			return nil, fmt.Errorf("读取源设备人员列表失败 (SDK错误码=%d)", code)
+		}
 	}
 	if wantFP {
-		if r, err := invokeExact(h.disp, "ReadAllTemplate", vI4(mn)); err == nil {
-			_ = r.Clear()
+		rFP, err := invokeExact(h.disp, "ReadAllTemplate", vI4(mn))
+		if err != nil {
+			return nil, fmt.Errorf("读取源设备指纹模板缓存失败: %w", err)
 		}
+		_ = rFP.Clear()
 	}
 
 	bundles := make([]map[string]any, 0)
+	foundSet := make(map[string]bool, len(pinSet))
 	matched := 0
 	totalExpected := len(pinSet)
 	for {
@@ -1262,7 +1319,7 @@ func (w *Worker) handleReadUserBundle(reqID string, p map[string]any) (any, erro
 			_ = readAndFreeBSTR(&pinPtr)
 			_ = readAndFreeBSTR(&namePtr)
 			_ = readAndFreeBSTR(&pwdPtr)
-			break
+			return nil, fmt.Errorf("读取源设备人员Bundle中断: %w", err)
 		}
 		more := boolVal(r)
 		_ = r.Clear()
@@ -1275,6 +1332,7 @@ func (w *Worker) handleReadUserBundle(reqID string, p map[string]any) (any, erro
 		if len(pinSet) > 0 && !pinSet[pin] {
 			continue
 		}
+		foundSet[pin] = true
 		matched++
 		if totalExpected > 0 {
 			emitProgress(reqID, matched, totalExpected, fmt.Sprintf("正在读取源设备数据：%s (%s) %d/%d", name, pin, matched, totalExpected))
@@ -1312,7 +1370,18 @@ func (w *Worker) handleReadUserBundle(reqID string, p map[string]any) (any, erro
 			"face_base64":  faceB64,
 		})
 	}
-	return map[string]any{"bundles": bundles}, nil
+	missingPINs := make([]string, 0)
+	if len(pins) > 0 {
+		seenMissing := make(map[string]bool, len(pins))
+		for _, want := range pins {
+			if want == "" || foundSet[want] || seenMissing[want] {
+				continue
+			}
+			seenMissing[want] = true
+			missingPINs = append(missingPINs, want)
+		}
+	}
+	return map[string]any{"bundles": bundles, "missing_pins": missingPINs}, nil
 }
 
 func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, error) {
@@ -1528,14 +1597,32 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 		}
 	}
 
+	batchFailed := false
 	if batchMode {
-		if r, err := invokeExact(h.disp, "BatchUpdate", vI4(mn)); err == nil {
+		r, err := invokeExact(h.disp, "BatchUpdate", vI4(mn))
+		batchOK := false
+		if err == nil {
+			batchOK = boolVal(r)
 			_ = r.Clear()
+		}
+		if err != nil || !batchOK {
+			batchFailed = true
+			errMsg := ""
+			if err != nil {
+				errMsg = fmt.Sprintf("批量提交失败(BatchUpdate): %v", err)
+			} else {
+				errMsg = fmt.Sprintf("批量提交失败(BatchUpdate, err=%d)", h.getLastError())
+			}
+			for i := range outcomes {
+				outcomes[i].infoOK = false
+				outcomes[i].fpSynced = 0
+				outcomes[i].errs = append(outcomes[i].errs, errMsg)
+			}
 		}
 	}
 
 	// Stage 2: Face photos are sent outside batch mode so SendUserFacePhoto commits cleanly.
-	if syncFace {
+	if syncFace && !batchFailed {
 		for i := range outcomes {
 			o := &outcomes[i]
 			if o.faceB64 == "" {
@@ -1584,7 +1671,7 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 	return map[string]any{"results": results}, nil
 }
 
-func (h *zkHandle) readLogsMethod(mn int32, useMask bool) ([]map[string]any, int) {
+func (h *zkHandle) readLogsMethod(mn int32, useMask bool) ([]map[string]any, int, error) {
 	logs := make([]map[string]any, 0)
 	invalid := 0
 	for {
@@ -1606,7 +1693,7 @@ func (h *zkHandle) readLogsMethod(mn int32, useMask bool) ([]map[string]any, int
 		if err != nil {
 			_ = readAndFreeBSTR(&pinPtr)
 			_ = readAndFreeBSTR(&tempPtr)
-			break
+			return logs, invalid, err
 		}
 		more := boolVal(r)
 		_ = r.Clear()
@@ -1627,7 +1714,7 @@ func (h *zkHandle) readLogsMethod(mn int32, useMask bool) ([]map[string]any, int
 			invalid++
 		}
 	}
-	return logs, invalid
+	return logs, invalid, nil
 }
 
 func (w *Worker) handlePullLogs(p map[string]any) (any, error) {
@@ -1715,12 +1802,12 @@ func (w *Worker) handlePullLogs(p map[string]any) (any, error) {
 		return nil, fmt.Errorf("读取时间段考勤失败 (SDK错误码=%d)", code)
 	}
 
-	logs, invalid := h.readLogsMethod(mn, primaryMask)
-	if invalid > 0 && invalid >= len(logs) {
+	logs, invalid, readErr := h.readLogsMethod(mn, primaryMask)
+	if readErr != nil || (invalid > 0 && invalid >= len(logs)) {
 		if okRetry, _ := readTime(); okRetry {
-			altLogs, altInvalid := h.readLogsMethod(mn, !primaryMask)
-			if len(altLogs) > len(logs) || altInvalid < invalid {
-				logs, invalid = altLogs, altInvalid
+			altLogs, altInvalid, altErr := h.readLogsMethod(mn, !primaryMask)
+			if altErr == nil && (readErr != nil || len(altLogs) > len(logs) || altInvalid < invalid) {
+				logs, invalid, readErr = altLogs, altInvalid, nil
 				if !primaryMask {
 					modeUsed = "with_mask"
 				} else {
@@ -1728,6 +1815,9 @@ func (w *Worker) handlePullLogs(p map[string]any) (any, error) {
 				}
 			}
 		}
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("读取考勤记录中断: %w", readErr)
 	}
 
 	filtered := make([]map[string]any, 0, len(logs))

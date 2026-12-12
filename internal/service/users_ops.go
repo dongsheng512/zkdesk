@@ -12,13 +12,14 @@ import (
 
 	"zk_mac/internal/exporter"
 	"zk_mac/internal/models"
+	"zk_mac/internal/store"
 )
 
 func (s *ZKService) UpsertUser(req models.UpsertUserRequest) ([]models.ActionDeviceResult, error) {
 	req.PIN = strings.TrimSpace(req.PIN)
 	req.Name = strings.TrimSpace(req.Name)
-	if req.PIN == "" {
-		return nil, errors.New("工号不能为空")
+	if err := store.ValidatePIN(req.PIN); err != nil {
+		return nil, err
 	}
 	if len(req.DeviceIDs) == 0 {
 		return nil, errors.New("请至少选择一台目标考勤机")
@@ -27,17 +28,22 @@ func (s *ZKService) UpsertUser(req models.UpsertUserRequest) ([]models.ActionDev
 		return nil, err
 	}
 
-	// Persist local HR metadata (department / work status / note) alongside hardware write
+	backupPath, bakErr := s.store.WriteBackup("upsert_user_"+req.PIN, req)
+	if bakErr != nil {
+		return nil, fmt.Errorf("写入前自动备份失败，已中止操作: %w", bakErr)
+	}
+
+	// Persist local HR metadata (department / work status / note) only after pre-write backup succeeds
 	if req.Department != "" || req.WorkStatus != "" || req.ProfileNote != "" {
-		_ = s.store.SaveProfile(models.UserProfile{
+		if err := s.store.SaveProfile(models.UserProfile{
 			PIN:        req.PIN,
 			Department: strings.TrimSpace(req.Department),
 			WorkStatus: strings.TrimSpace(req.WorkStatus),
 			Note:       strings.TrimSpace(req.ProfileNote),
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("保存本地部门档案失败: %w", err)
+		}
 	}
-
-	backupPath, _ := s.store.WriteBackup("upsert_user_"+req.PIN, req)
 	results := make([]models.ActionDeviceResult, 0, len(req.DeviceIDs))
 	okCnt := 0
 	var errParts []string
@@ -88,8 +94,8 @@ func (s *ZKService) UpsertUser(req models.UpsertUserRequest) ([]models.ActionDev
 // SaveUserProfile updates local department/status/note without touching any device.
 func (s *ZKService) SaveUserProfile(profile models.UserProfile) (models.UserMatrixResponse, error) {
 	profile.PIN = strings.TrimSpace(profile.PIN)
-	if profile.PIN == "" {
-		return models.UserMatrixResponse{}, errors.New("工号不能为空")
+	if err := store.ValidatePIN(profile.PIN); err != nil {
+		return models.UserMatrixResponse{}, err
 	}
 	profile.Department = strings.TrimSpace(profile.Department)
 	profile.WorkStatus = strings.TrimSpace(profile.WorkStatus)
@@ -139,7 +145,10 @@ func (s *ZKService) ImportProfilesFromDialog() (models.ImportProfilesResponse, e
 // ClearUserBiometric clears only fingerprints, password, or face while keeping the employee record.
 func (s *ZKService) ClearUserBiometric(req models.ClearBiometricRequest) ([]models.ActionDeviceResult, error) {
 	req.PIN = strings.TrimSpace(req.PIN)
-	if req.PIN == "" || len(req.DeviceIDs) == 0 {
+	if err := store.ValidatePIN(req.PIN); err != nil {
+		return nil, err
+	}
+	if len(req.DeviceIDs) == 0 {
 		return nil, errors.New("请指定工号和目标考勤机")
 	}
 	if err := s.requireConnectedIDs(req.DeviceIDs...); err != nil {
@@ -155,7 +164,10 @@ func (s *ZKService) ClearUserBiometric(req models.ClearBiometricRequest) ([]mode
 		return nil, fmt.Errorf("不支持的清理类型: %s", req.Target)
 	}
 
-	backupPath, _ := s.store.WriteBackup("clear_"+req.Target+"_"+req.PIN, req)
+	backupPath, bakErr := s.store.WriteBackup("clear_"+req.Target+"_"+req.PIN, req)
+	if bakErr != nil {
+		return nil, fmt.Errorf("清理前自动备份失败，已中止操作: %w", bakErr)
+	}
 	results := make([]models.ActionDeviceResult, 0, len(req.DeviceIDs))
 	okCnt := 0
 	var errs []string
@@ -200,16 +212,26 @@ func (s *ZKService) DeleteUsers(req models.DeleteUsersRequest) ([]models.ActionD
 	if len(req.PINs) == 0 || len(req.DeviceIDs) == 0 {
 		return nil, errors.New("请选择要删除的工号和目标设备")
 	}
+	for i, pin := range req.PINs {
+		pin = strings.TrimSpace(pin)
+		if err := store.ValidatePIN(pin); err != nil {
+			return nil, err
+		}
+		req.PINs[i] = pin
+	}
 	if err := s.requireConnectedIDs(req.DeviceIDs...); err != nil {
 		return nil, err
 	}
 
 	// Backup affected cached snapshots before deleting from hardware
 	snaps := s.store.LoadSnapshots()
-	backupPath, _ := s.store.WriteBackup("delete_users", map[string]any{
+	backupPath, bakErr := s.store.WriteBackup("delete_users", map[string]any{
 		"request":   req,
 		"snapshots": snaps,
 	})
+	if bakErr != nil {
+		return nil, fmt.Errorf("删除前自动备份失败，已中止操作: %w", bakErr)
+	}
 
 	results := make([]models.ActionDeviceResult, 0, len(req.DeviceIDs))
 	total := len(req.DeviceIDs) * len(req.PINs)
@@ -293,30 +315,51 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 	}
 
 	s.emitProgress("sync", fmt.Sprintf("正在从源设备 %s 读取 %d 名员工的完整数据...", srcDev.Name, len(req.PINs)), 1, len(req.TargetDeviceIDs)+1, false)
-	readCtx, cancelRead := context.WithTimeout(context.Background(), longReadHardTimeout)
-	readParams := deviceParams(srcDev)
-	readParams["pins"] = req.PINs
-	readParams["include_fp"] = req.SyncFP
-	readParams["include_face"] = req.SyncFace
 
-	var bundleResp struct {
-		Bundles []map[string]any `json:"bundles"`
+	pinChunks := chunkStrings(req.PINs, readBundleChunkSize)
+	allBundles := make([]map[string]any, 0, len(req.PINs))
+	foundSet := make(map[string]bool, len(req.PINs))
+	for cIdx, pinChunk := range pinChunks {
+		readCtx, cancelRead := context.WithTimeout(context.Background(), longReadHardTimeout)
+		readParams := deviceParams(srcDev)
+		readParams["pins"] = pinChunk
+		readParams["include_fp"] = req.SyncFP
+		readParams["include_face"] = req.SyncFace
+
+		var bundleResp struct {
+			Bundles []map[string]any `json:"bundles"`
+		}
+		err = s.worker.CallWithIdleTimeout(readCtx, readBundleIdleTimeout, "read_user_bundle", readParams, &bundleResp, func(cur, total int, msg string) {
+			s.emitProgress("sync", fmt.Sprintf("[%s 批 %d/%d] %s", srcDev.Name, cIdx+1, len(pinChunks), msg), cur, total, false)
+		})
+		cancelRead()
+		if err != nil {
+			s.emitProgress("sync", "读取源设备失败: "+err.Error(), 0, 1, true)
+			return models.SyncUsersResponse{}, err
+		}
+		for _, b := range bundleResp.Bundles {
+			if p, _ := b["pin"].(string); p != "" {
+				foundSet[p] = true
+			}
+		}
+		allBundles = append(allBundles, bundleResp.Bundles...)
 	}
-	err = s.worker.CallWithIdleTimeout(readCtx, readBundleIdleTimeout, "read_user_bundle", readParams, &bundleResp, func(cur, total int, msg string) {
-		s.emitProgress("sync", fmt.Sprintf("[%s] %s", srcDev.Name, msg), cur, total, false)
-	})
-	cancelRead()
-	if err != nil {
-		s.emitProgress("sync", "读取源设备失败: "+err.Error(), 0, 1, true)
-		return models.SyncUsersResponse{}, err
-	}
-	if len(bundleResp.Bundles) == 0 {
+	if len(allBundles) == 0 {
 		s.emitProgress("sync", "源设备上未找到所选员工", 1, 1, true)
 		return models.SyncUsersResponse{}, errors.New("源设备上未找到所选工号")
 	}
 
+	missingPINs := make([]string, 0)
+	seenMissing := make(map[string]bool, len(req.PINs))
+	for _, want := range req.PINs {
+		if want != "" && !foundSet[want] && !seenMissing[want] {
+			seenMissing[want] = true
+			missingPINs = append(missingPINs, want)
+		}
+	}
+
 	// Cache downloaded faces locally & save backup
-	for _, b := range bundleResp.Bundles {
+	for _, b := range allBundles {
 		pin, _ := b["pin"].(string)
 		b64, _ := b["face_base64"].(string)
 		if pin != "" && b64 != "" {
@@ -325,16 +368,20 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 			}
 		}
 	}
-	backupPath, _ := s.store.WriteBackup("sync_bundles_"+srcDev.ID, map[string]any{
+	backupPath, bakErr := s.store.WriteBackup("sync_bundles_"+srcDev.ID, map[string]any{
 		"request": req,
-		"bundles": bundleResp.Bundles,
+		"bundles": allBundles,
 	})
+	if bakErr != nil {
+		return models.SyncUsersResponse{}, fmt.Errorf("跨机同步前自动备份失败，已中止操作: %w", bakErr)
+	}
 
 	resp := models.SyncUsersResponse{
 		SourceDeviceID: srcDev.ID,
 		RequestedPINs:  len(req.PINs),
-		ReadBundles:    len(bundleResp.Bundles),
+		ReadBundles:    len(allBundles),
 		BackupPath:     backupPath,
+		MissingPINs:    missingPINs,
 		Results:        make([]models.SyncDeviceResult, 0, len(req.TargetDeviceIDs)),
 	}
 
@@ -347,12 +394,12 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 			resp.Results = append(resp.Results, models.SyncDeviceResult{DeviceID: targetID, Success: false, Error: err.Error()})
 			continue
 		}
-		s.emitProgress("sync", fmt.Sprintf("正在同步 %d 人到 %s...", len(bundleResp.Bundles), tDev.Name), 1, len(bundleResp.Bundles), false)
+		s.emitProgress("sync", fmt.Sprintf("正在同步 %d 人到 %s...", len(allBundles), tDev.Name), 1, len(allBundles), false)
 
 		devRes := s.writeBundlesChunked(
 			"sync",
 			tDev,
-			bundleResp.Bundles,
+			allBundles,
 			req.SyncInfo,
 			req.SyncFP,
 			req.SyncFace,
@@ -362,8 +409,11 @@ func (s *ZKService) SyncUsersBetweenDevices(req models.SyncUsersRequest) (models
 		resp.Results = append(resp.Results, devRes)
 	}
 
-	allSyncOK := true
+	allSyncOK := len(missingPINs) == 0
 	var syncDetails []string
+	if len(missingPINs) > 0 {
+		syncDetails = append(syncDetails, fmt.Sprintf("源设备未找到工号: %s", strings.Join(missingPINs, ", ")))
+	}
 	for _, r := range resp.Results {
 		if !r.Success {
 			allSyncOK = false
@@ -404,6 +454,23 @@ func scoreCell(c models.MatrixCell) int {
 		score += 1
 	}
 	return score
+}
+
+func sourceHasExtraOrDifferentFPs(src, dst models.MatrixCell) bool {
+	if len(src.FPDigests) == 0 || len(dst.FPDigests) == 0 {
+		return src.FPCount > dst.FPCount
+	}
+	dstBySlot := make(map[int]models.FingerprintDigest, len(dst.FPDigests))
+	for _, fp := range dst.FPDigests {
+		dstBySlot[fp.FingerID] = fp
+	}
+	for _, fp := range src.FPDigests {
+		d, ok := dstBySlot[fp.FingerID]
+		if !ok || d.Digest != fp.Digest || d.Flag != fp.Flag {
+			return true
+		}
+	}
+	return false
 }
 
 // PreviewSmartSync computes a read-only reconciliation plan without touching any hardware.
@@ -502,7 +569,7 @@ func (s *ZKService) PreviewSmartSync(mode, masterDeviceID string, pins []string,
 					need = true
 					addReason("补齐人脸")
 				}
-				if syncFP && srcCell.FPCount > tc.FPCount {
+				if syncFP && sourceHasExtraOrDifferentFPs(srcCell, tc) {
 					need = true
 					addReason("补齐指纹")
 				}

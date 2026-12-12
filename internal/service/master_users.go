@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +16,7 @@ import (
 
 	"zk_mac/internal/exporter"
 	"zk_mac/internal/models"
+	"zk_mac/internal/store"
 )
 
 // ==================== User Matrix & Cross-Device Sync ====================
@@ -57,6 +60,11 @@ func (s *ZKService) RefreshUsers(deviceIDs []string, includeFP bool) (models.Use
 		return models.UserMatrixResponse{}, err
 	}
 
+	var prevSnaps map[string]models.DeviceUserSnapshot
+	if !includeFP {
+		prevSnaps = s.store.LoadSnapshots()
+	}
+
 	var devErrs []string
 	for i, d := range targets {
 		s.emitProgress("users", fmt.Sprintf("正在拉取 %s 员工与指纹信息...", d.Name), i+1, len(targets), false)
@@ -75,6 +83,11 @@ func (s *ZKService) RefreshUsers(deviceIDs []string, includeFP bool) (models.Use
 				HasFace   bool   `json:"has_face"`
 				FPIndices []int  `json:"fp_indices"`
 				FPCount   int    `json:"fp_count"`
+				FPDigests []struct {
+					FingerID int    `json:"finger_id"`
+					Flag     int    `json:"flag"`
+					Digest   string `json:"digest"`
+				} `json:"fp_digests"`
 			} `json:"users"`
 			FacePhotoPINs []string `json:"face_photo_pins"`
 		}
@@ -86,6 +99,14 @@ func (s *ZKService) RefreshUsers(deviceIDs []string, includeFP bool) (models.Use
 		}
 		users := make([]models.DeviceUser, 0, len(resp.Users))
 		for _, u := range resp.Users {
+			digests := make([]models.FingerprintDigest, 0, len(u.FPDigests))
+			for _, fp := range u.FPDigests {
+				digests = append(digests, models.FingerprintDigest{
+					FingerID: fp.FingerID,
+					Flag:     fp.Flag,
+					Digest:   fp.Digest,
+				})
+			}
 			users = append(users, models.DeviceUser{
 				PIN:       u.PIN,
 				Name:      u.Name,
@@ -96,7 +117,13 @@ func (s *ZKService) RefreshUsers(deviceIDs []string, includeFP bool) (models.Use
 				HasFace:   u.HasFace,
 				FPIndices: u.FPIndices,
 				FPCount:   u.FPCount,
+				FPDigests: digests,
 			})
+		}
+		if !includeFP {
+			if prevSnap, ok := prevSnaps[d.ID]; ok {
+				users = mergeDeviceUsersPreservingFP(users, prevSnap.Users)
+			}
 		}
 		if saveErr := s.store.SaveSnapshot(models.DeviceUserSnapshot{
 			DeviceID:      d.ID,
@@ -117,6 +144,26 @@ func (s *ZKService) RefreshUsers(deviceIDs []string, includeFP bool) (models.Use
 		return matrix, fmt.Errorf("刷新考勤机名单失败：%s", strings.Join(devErrs, "；"))
 	}
 	return matrix, nil
+}
+
+func mergeDeviceUsersPreservingFP(fresh []models.DeviceUser, prev []models.DeviceUser) []models.DeviceUser {
+	if len(prev) == 0 || len(fresh) == 0 {
+		return fresh
+	}
+	prevByPIN := make(map[string]models.DeviceUser, len(prev))
+	for _, u := range prev {
+		prevByPIN[u.PIN] = u
+	}
+	out := make([]models.DeviceUser, len(fresh))
+	for i, u := range fresh {
+		if old, ok := prevByPIN[u.PIN]; ok {
+			u.FPIndices = old.FPIndices
+			u.FPCount = old.FPCount
+			u.FPDigests = old.FPDigests
+		}
+		out[i] = u
+	}
+	return out
 }
 
 func (s *ZKService) buildMatrix(devs []models.DeviceConfig, snaps map[string]models.DeviceUserSnapshot) models.UserMatrixResponse {
@@ -228,6 +275,7 @@ func (s *ZKService) buildMatrix(devs []models.DeviceConfig, snaps map[string]mod
 				Card:      u.Card,
 				HasFace:   u.HasFace,
 				FPCount:   u.FPCount,
+				FPDigests: u.FPDigests,
 			}
 		}
 	}
@@ -334,12 +382,15 @@ func (s *ZKService) buildMatrix(devs []models.DeviceConfig, snaps map[string]mod
 				pullDiffs = append(pullDiffs, "机器有新人脸")
 				addReason("机器有新人脸")
 			}
-			if row.MasterFPCount > cell.FPCount {
-				pushDiffs = append(pushDiffs, fmt.Sprintf("待下发指纹(%d→%d)", row.MasterFPCount, cell.FPCount))
-				addReason("指纹待下发")
-			} else if cell.FPCount > row.MasterFPCount {
-				pullDiffs = append(pullDiffs, fmt.Sprintf("机器有新指纹(%d>%d)", cell.FPCount, row.MasterFPCount))
-				addReason("机器有新指纹")
+			if needPushFP, needPullFP, pushFPMsg, pullFPMsg := compareFingerprints(masterUsers[row.PIN].Fingerprints, cell.FPDigests, row.MasterFPCount, cell.FPCount); needPushFP || needPullFP {
+				if needPushFP {
+					pushDiffs = append(pushDiffs, pushFPMsg)
+					addReason("指纹待下发")
+				}
+				if needPullFP {
+					pullDiffs = append(pullDiffs, pullFPMsg)
+					addReason("机器有新指纹")
+				}
 			}
 
 			switch {
@@ -422,8 +473,8 @@ func (s *ZKService) buildMatrix(devs []models.DeviceConfig, snaps map[string]mod
 func (s *ZKService) SaveMasterUser(req models.SaveMasterUserRequest) (models.UserMatrixResponse, error) {
 	req.PIN = strings.TrimSpace(req.PIN)
 	req.Name = strings.TrimSpace(req.Name)
-	if req.PIN == "" {
-		return models.UserMatrixResponse{}, errors.New("工号不能为空")
+	if err := store.ValidatePIN(req.PIN); err != nil {
+		return models.UserMatrixResponse{}, err
 	}
 
 	existingMap, _ := s.store.LoadMasterUsers()
@@ -492,8 +543,8 @@ func (s *ZKService) SaveMasterUser(req models.SaveMasterUserRequest) (models.Use
 // DeleteMasterUser removes a user from the local master DB (keeping a backup in backups/).
 func (s *ZKService) DeleteMasterUser(pin string) (models.UserMatrixResponse, error) {
 	pin = strings.TrimSpace(pin)
-	if pin == "" {
-		return models.UserMatrixResponse{}, errors.New("工号不能为空")
+	if err := store.ValidatePIN(pin); err != nil {
+		return models.UserMatrixResponse{}, err
 	}
 	backupPath, err := s.store.DeleteMasterUser(pin)
 	if err != nil {
@@ -520,7 +571,11 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 	profiles := s.store.LoadProfiles()
 	backupPath := ""
 	if len(masterUsers) > 0 {
-		backupPath, _ = s.store.WriteBackup("pre_pull_to_master", masterUsers)
+		var bakErr error
+		backupPath, bakErr = s.store.WriteBackup("pre_pull_to_master", masterUsers)
+		if bakErr != nil {
+			return models.PullToMasterResponse{}, fmt.Errorf("吸纳前自动备份失败，已中止操作: %w", bakErr)
+		}
 	}
 
 	resp := models.PullToMasterResponse{
@@ -538,38 +593,76 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 		}
 		s.emitProgress("pull_master", fmt.Sprintf("正在从 %s 读取员工数据到本地库 (%d/%d)...", dev.Name, devIdx+1, len(req.DeviceIDs)), devIdx+1, len(req.DeviceIDs), false)
 
-		ctx, cancel := context.WithTimeout(context.Background(), longReadHardTimeout)
-		params := deviceParams(dev)
-		params["pins"] = req.PINs
-		params["include_fp"] = req.IncludeFP
-		params["include_face"] = req.IncludeFace
-
-		var bundleResp struct {
-			Bundles []struct {
-				PIN          string `json:"pin"`
-				Name         string `json:"name"`
-				Password     string `json:"password"`
-				Privilege    int    `json:"privilege"`
-				Enabled      bool   `json:"enabled"`
-				Card         string `json:"card"`
-				FaceBase64   string `json:"face_base64"`
-				Fingerprints []struct {
-					FingerID int    `json:"finger_id"`
-					Flag     int    `json:"flag"`
-					Template string `json:"template"`
-				} `json:"fingerprints"`
-			} `json:"bundles"`
+		targetPINs := req.PINs
+		if len(targetPINs) == 0 {
+			listCtx, cancelList := context.WithTimeout(context.Background(), 60*time.Second)
+			listParams := deviceParams(dev)
+			listParams["include_fp"] = false
+			var listResp struct {
+				Users []struct {
+					PIN string `json:"pin"`
+				} `json:"users"`
+			}
+			listErr := s.worker.Call(listCtx, "list_users", listParams, &listResp)
+			cancelList()
+			if listErr != nil {
+				resp.Errors = append(resp.Errors, fmt.Sprintf("%s: %v", dev.Name, listErr))
+				continue
+			}
+			targetPINs = make([]string, 0, len(listResp.Users))
+			for _, u := range listResp.Users {
+				if u.PIN != "" {
+					targetPINs = append(targetPINs, u.PIN)
+				}
+			}
 		}
-		err = s.worker.CallWithIdleTimeout(ctx, readBundleIdleTimeout, "read_user_bundle", params, &bundleResp, func(cur, total int, msg string) {
-			s.emitProgress("pull_master", fmt.Sprintf("[%s] %s", dev.Name, msg), cur, total, false)
-		})
-		cancel()
-		if err != nil {
-			resp.Errors = append(resp.Errors, fmt.Sprintf("%s: %v", dev.Name, err))
+		if len(targetPINs) == 0 {
 			continue
 		}
 
-		for _, b := range bundleResp.Bundles {
+		type pullBundleItem struct {
+			PIN          string `json:"pin"`
+			Name         string `json:"name"`
+			Password     string `json:"password"`
+			Privilege    int    `json:"privilege"`
+			Enabled      bool   `json:"enabled"`
+			Card         string `json:"card"`
+			FaceBase64   string `json:"face_base64"`
+			Fingerprints []struct {
+				FingerID int    `json:"finger_id"`
+				Flag     int    `json:"flag"`
+				Template string `json:"template"`
+			} `json:"fingerprints"`
+		}
+		var devBundles []pullBundleItem
+		devFailed := false
+		pinChunks := chunkStrings(targetPINs, readBundleChunkSize)
+		for cIdx, pinChunk := range pinChunks {
+			ctx, cancel := context.WithTimeout(context.Background(), longReadHardTimeout)
+			params := deviceParams(dev)
+			params["pins"] = pinChunk
+			params["include_fp"] = req.IncludeFP
+			params["include_face"] = req.IncludeFace
+
+			var bundleResp struct {
+				Bundles []pullBundleItem `json:"bundles"`
+			}
+			err = s.worker.CallWithIdleTimeout(ctx, readBundleIdleTimeout, "read_user_bundle", params, &bundleResp, func(cur, total int, msg string) {
+				s.emitProgress("pull_master", fmt.Sprintf("[%s 批 %d/%d] %s", dev.Name, cIdx+1, len(pinChunks), msg), cur, total, false)
+			})
+			cancel()
+			if err != nil {
+				resp.Errors = append(resp.Errors, fmt.Sprintf("%s: %v", dev.Name, err))
+				devFailed = true
+				break
+			}
+			devBundles = append(devBundles, bundleResp.Bundles...)
+		}
+		if devFailed {
+			continue
+		}
+
+		for _, b := range devBundles {
 			if b.PIN == "" {
 				continue
 			}
@@ -660,6 +753,19 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 		}
 	}
 
+	if len(req.PINs) > 0 {
+		seenMissing := map[string]bool{}
+		for _, want := range req.PINs {
+			if want != "" && !processedSet[want] && !seenMissing[want] {
+				seenMissing[want] = true
+				resp.MissingPINs = append(resp.MissingPINs, want)
+			}
+		}
+		if len(resp.MissingPINs) > 0 {
+			resp.Errors = append(resp.Errors, fmt.Sprintf("以下工号在所选设备中未找到: %s", strings.Join(resp.MissingPINs, ", ")))
+		}
+	}
+
 	resp.TotalProcessed = len(processedSet)
 	if err := s.store.SaveMasterUsersMap(masterUsers); err != nil {
 		return resp, fmt.Errorf("保存本地人员主库失败: %w", err)
@@ -680,10 +786,90 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 
 const (
 	writeBundleChunkSize   = 25
+	readBundleChunkSize    = 40
 	writeBundleIdleTimeout = 75 * time.Second
 	readBundleIdleTimeout  = 90 * time.Second
 	longReadHardTimeout    = 15 * time.Minute
 )
+
+func fingerprintDigest(tpl string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(tpl)))
+	return hex.EncodeToString(sum[:])
+}
+
+func compareFingerprints(masterFPs []models.FingerprintTemplate, cellFPs []models.FingerprintDigest, masterCount, cellCount int) (needPush bool, needPull bool, pushMsg string, pullMsg string) {
+	if len(cellFPs) == 0 {
+		if masterCount > cellCount {
+			return true, false, fmt.Sprintf("待下发指纹(%d→%d)", masterCount, cellCount), ""
+		}
+		if cellCount > masterCount {
+			return false, true, "", fmt.Sprintf("机器有新指纹(%d>%d)", cellCount, masterCount)
+		}
+		return false, false, "", ""
+	}
+	masterBySlot := make(map[int]models.FingerprintTemplate, len(masterFPs))
+	for _, fp := range masterFPs {
+		if fp.Template == "" {
+			continue
+		}
+		masterBySlot[fp.FingerID] = fp
+	}
+	cellBySlot := make(map[int]models.FingerprintDigest, len(cellFPs))
+	for _, fp := range cellFPs {
+		cellBySlot[fp.FingerID] = fp
+	}
+
+	missingOnDev := 0
+	changedSlot := 0
+	for slot, mFP := range masterBySlot {
+		cFP, ok := cellBySlot[slot]
+		if !ok {
+			missingOnDev++
+			continue
+		}
+		if cFP.Digest != fingerprintDigest(mFP.Template) || cFP.Flag != mFP.Flag {
+			changedSlot++
+		}
+	}
+	extraOnDev := 0
+	for slot := range cellBySlot {
+		if _, ok := masterBySlot[slot]; !ok {
+			extraOnDev++
+		}
+	}
+
+	if missingOnDev > 0 || changedSlot > 0 {
+		needPush = true
+		if changedSlot > 0 && missingOnDev == 0 {
+			pushMsg = fmt.Sprintf("指纹模板/标志变化(%d处)", changedSlot)
+		} else {
+			pushMsg = fmt.Sprintf("待下发指纹(%d→%d)", len(masterBySlot), len(cellBySlot))
+		}
+	}
+	if extraOnDev > 0 || (len(masterBySlot) == 0 && len(cellBySlot) > 0) {
+		needPull = true
+		pullMsg = fmt.Sprintf("机器有新指纹(%d>%d)", len(cellBySlot), len(masterBySlot))
+	}
+	return needPush, needPull, pushMsg, pullMsg
+}
+
+func chunkStrings(items []string, size int) [][]string {
+	if len(items) == 0 {
+		return nil
+	}
+	if size <= 0 || len(items) <= size {
+		return [][]string{items}
+	}
+	chunks := make([][]string, 0, (len(items)+size-1)/size)
+	for i := 0; i < len(items); i += size {
+		end := i + size
+		if end > len(items) {
+			end = len(items)
+		}
+		chunks = append(chunks, items[i:end])
+	}
+	return chunks
+}
 
 func chunkUserBundles(bundles []map[string]any, size int) [][]map[string]any {
 	if len(bundles) == 0 {
@@ -876,10 +1062,13 @@ func (s *ZKService) PushMasterToDevices(req models.PushMasterToDevicesRequest) (
 		return models.SyncUsersResponse{}, errors.New("所选工号均不在本地主库中，请先吸纳或保存到本地主库")
 	}
 
-	backupPath, _ := s.store.WriteBackup("push_master_to_devices", map[string]any{
+	backupPath, bakErr := s.store.WriteBackup("push_master_to_devices", map[string]any{
 		"request": req,
 		"count":   len(bundles),
 	})
+	if bakErr != nil {
+		return models.SyncUsersResponse{}, fmt.Errorf("下发前自动备份失败，已中止操作: %w", bakErr)
+	}
 
 	resp := models.SyncUsersResponse{
 		SourceDeviceID: "master",

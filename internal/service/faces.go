@@ -492,28 +492,44 @@ func (s *ZKService) UploadFacePhoto(pin, sourcePath string, targetDeviceIDs []st
 
 func (s *ZKService) DeleteFacePhoto(pin string, deviceIDs []string) ([]models.ActionDeviceResult, error) {
 	pin = strings.TrimSpace(pin)
-	if pin == "" || len(deviceIDs) == 0 {
+	if err := store.ValidatePIN(pin); err != nil {
+		return nil, err
+	}
+	if len(deviceIDs) == 0 {
 		return nil, errors.New("请指定工号和设备")
 	}
 	if err := s.requireConnectedIDs(deviceIDs...); err != nil {
 		return nil, err
 	}
 	results := make([]models.ActionDeviceResult, 0, len(deviceIDs))
+	okCnt := 0
+	var errParts []string
 	for i, devID := range deviceIDs {
 		dev, err := s.findDevice(devID)
 		if err != nil {
 			results = append(results, models.ActionDeviceResult{DeviceID: devID, OK: false, Error: err.Error()})
+			errParts = append(errParts, devID+": "+err.Error())
 			continue
 		}
 		s.emitProgress("face_delete", fmt.Sprintf("正在从 %s 删除 %s 人脸...", dev.Name, pin), i+1, len(deviceIDs), false)
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		params := deviceParams(dev)
 		params["pin"] = pin
-		err = s.worker.Call(ctx, "delete_face_photo", params, nil)
+		var delResp struct {
+			DeletedPhoto bool `json:"deleted_photo"`
+			DeletedFace  bool `json:"deleted_face"`
+		}
+		err = s.worker.Call(ctx, "delete_face_photo", params, &delResp)
 		cancel()
 		if err != nil {
 			results = append(results, models.ActionDeviceResult{DeviceID: dev.ID, DeviceName: dev.Name, OK: false, Error: err.Error()})
+			errParts = append(errParts, dev.Name+": "+err.Error())
+		} else if !delResp.DeletedPhoto && !delResp.DeletedFace {
+			msg := "设备未确认删除任何人脸数据"
+			results = append(results, models.ActionDeviceResult{DeviceID: dev.ID, DeviceName: dev.Name, OK: false, Error: msg})
+			errParts = append(errParts, dev.Name+": "+msg)
 		} else {
+			okCnt++
 			results = append(results, models.ActionDeviceResult{DeviceID: dev.ID, DeviceName: dev.Name, OK: true, Message: "已删除设备人脸"})
 		}
 	}
@@ -521,9 +537,9 @@ func (s *ZKService) DeleteFacePhoto(pin string, deviceIDs []string) ([]models.Ac
 		"delete_face",
 		"删除设备人脸",
 		fmt.Sprintf("工号 %s @ %d 台设备", pin, len(deviceIDs)),
-		fmt.Sprintf("执行完成 (%d 台)", len(deviceIDs)),
-		true,
-		"",
+		fmt.Sprintf("成功 %d / %d 台", okCnt, len(deviceIDs)),
+		len(errParts) == 0,
+		strings.Join(errParts, "；"),
 		"",
 	)
 	s.emitProgress("face_delete", "人脸删除完成", len(deviceIDs), len(deviceIDs), true)

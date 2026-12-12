@@ -208,6 +208,15 @@ export interface FacePhotoItem {
 }
 
 /**
+ * DeviceUser represents one user record on a specific device.
+ */
+export interface FingerprintDigest {
+    "fingerId": number;
+    "flag": number;
+    "digest": string;
+}
+
+/**
  * ImportProfilesResponse reports HR department/status import stats.
  */
 export interface ImportProfilesResponse {
@@ -236,6 +245,7 @@ export interface MatrixCell {
     "card": string;
     "hasFace": boolean;
     "fpCount": number;
+    "fpDigests"?: FingerprintDigest[] | null;
 
     /**
      * "synced" | "not_assigned" | "need_push" | "need_pull" | "both" | "resigned_present" | "no_snapshot"
@@ -407,6 +417,7 @@ export interface PullToMasterResponse {
     "fpsAbsorbed": number;
     "facesAbsorbed": number;
     "backupPath": string;
+    "missingPins"?: string[] | null;
     "errors"?: string[] | null;
 }
 
@@ -537,6 +548,7 @@ export interface SyncUsersResponse {
     "requestedPins": number;
     "readBundles": number;
     "backupPath": string;
+    "missingPins"?: string[] | null;
     "results": SyncDeviceResult[] | null;
 }
 
