@@ -681,7 +681,7 @@ export function DevicesView({
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
-                      title={`查看 ${dev.name} 单机名单`}
+                      title={`查看 ${dev.name} 机上名单与比对`}
                       onClick={() => onOpenDeviceUsers(dev.id)}
                     >
                       看名单
@@ -865,8 +865,8 @@ export function DevicesView({
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost device-act-icon"
-                            title={`查看 ${dev.name} 单机名单`}
-                            aria-label={`查看 ${dev.name} 单机名单`}
+                            title={`查看 ${dev.name} 机上名单与比对`}
+                            aria-label={`查看 ${dev.name} 机上名单与比对`}
                             onClick={() => onOpenDeviceUsers(dev.id)}
                           >
                             <Users size={13} />

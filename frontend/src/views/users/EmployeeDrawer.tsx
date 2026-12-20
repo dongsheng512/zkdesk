@@ -426,9 +426,11 @@ export function EmployeeDrawer({
                 <span>
                   {pendingLeave.type === 'perspective'
                     ? '当前员工有未保存修改，切换视图前请确认：'
-                    : pendingLeave.type === 'app_tab'
-                      ? '当前员工有未保存修改，切换页面前请确认：'
-                      : '当前档案有未保存修改，切换或关闭将丢失草稿'}
+                    : pendingLeave.type === 'sync_device'
+                      ? '当前员工有未保存修改，切换考勤机前请确认：'
+                      : pendingLeave.type === 'app_tab'
+                        ? '当前员工有未保存修改，切换页面前请确认：'
+                        : '当前档案有未保存修改，切换或关闭将丢失草稿'}
                 </span>
               </div>
               <div className="drawer-dirty-actions">
@@ -753,10 +755,10 @@ export function EmployeeDrawer({
                             type="button"
                             className="btn btn-sm btn-ghost"
                             style={{ marginLeft: 'auto' }}
-                            title={`在「单机名单」中查看 ${shortDeviceName(d.name)}`}
+                            title={`在「考勤机比对」中查看 ${shortDeviceName(d.name)}`}
                             onClick={() => onJumpToDeviceTab(d.id)}
                           >
-                            单机视角 <ArrowRight size={12} />
+                            查看此机 <ArrowRight size={12} />
                           </button>
                         </div>
 

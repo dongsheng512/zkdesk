@@ -5,7 +5,7 @@ import {
   SyncUsersResponse,
 } from '../../../bindings/zk_mac/internal/models';
 
-export type PerspectiveKey = 'local' | 'diff' | 'device';
+export type PerspectiveKey = 'local' | 'sync';
 export type DrawerTabKey = 'profile' | 'devices';
 import type { DeviceMemoryAction } from '../../utils/deviceSelection';
 export {
@@ -20,6 +20,7 @@ export type PendingDrawerLeave =
   | { type: 'close' }
   | { type: 'switch'; pin: string; tab: DrawerTabKey }
   | { type: 'jump_device'; deviceId: string }
+  | { type: 'sync_device'; deviceId: string }
   | { type: 'perspective'; next: PerspectiveKey; targetDevId?: string }
   | { type: 'app_tab'; nextTab: string };
 

@@ -14,7 +14,6 @@ import {
   HardDriveDownload,
   HardDriveUpload,
   Layers,
-  MonitorSmartphone,
   Pencil,
   Plug,
   RefreshCw,
@@ -100,23 +99,19 @@ export function UsersView({
     [connectedDevices]
   );
 
-  // Default first screen: 'local' (Local Staff Master DB)
+  // Default first screen: 'local' (Local Staff Master DB); 'sync' unifies all-device diff & single-device comparison
   const [perspective, setPerspective] = useState<PerspectiveKey>('local');
-  const [activeDeviceId, setActiveDeviceId] = useState<string>('');
+  const [syncDeviceId, setSyncDeviceId] = useState<string>('');
 
   useEffect(() => {
-    if (enabledDevices.length === 0) {
-      setActiveDeviceId('');
-      return;
+    if (syncDeviceId && !enabledDevices.some((d) => d.id === syncDeviceId)) {
+      setSyncDeviceId('');
     }
-    if (!activeDeviceId || !enabledDevices.some((d) => d.id === activeDeviceId)) {
-      setActiveDeviceId(connectedDeviceIds[0] || enabledDevices[0].id);
-    }
-  }, [enabledDevices, connectedDeviceIds, activeDeviceId]);
+  }, [enabledDevices, syncDeviceId]);
 
   const activeDevice = useMemo(
-    () => enabledDevices.find((d) => d.id === activeDeviceId) || null,
-    [enabledDevices, activeDeviceId]
+    () => (syncDeviceId ? enabledDevices.find((d) => d.id === syncDeviceId) || null : null),
+    [enabledDevices, syncDeviceId]
   );
 
   // Filters
@@ -126,20 +121,20 @@ export function UsersView({
   const [localDeviceFilter, setLocalDeviceFilter] = useState<string>(''); // '' | '__unassigned__' | <devId>
   const [localFilter, setLocalFilter] = useState<'all' | 'active' | 'resigned' | 'no_face' | 'no_fp'>('all');
   const [diffFilter, setDiffFilter] = useState<'diff' | 'pull' | 'push' | 'resigned'>('diff');
-  const [diffDeviceFilter, setDiffDeviceFilter] = useState<string>('');
-  const [devFilter, setDevFilter] = useState<'present' | 'not_assigned' | 'pull' | 'push' | 'resigned' | 'all'>('present');
+  const [devFilter, setDevFilter] = useState<'present' | 'not_assigned' | 'diff' | 'pull' | 'push' | 'resigned'>('present');
 
   // Selection (cleared on perspective/filter change or global Esc)
   const [selectedPins, setSelectedPins] = useState<string[]>([]);
 
   useEffect(() => {
     setSelectedPins([]);
-  }, [query, filterDept, localDeviceFilter, localFilter, diffFilter, diffDeviceFilter, devFilter]);
+  }, [query, filterDept, localDeviceFilter, localFilter, diffFilter, syncDeviceId, devFilter]);
 
   useEffect(() => {
     if (initialDeviceNav?.deviceId) {
-      setPerspective('device');
-      setActiveDeviceId(initialDeviceNav.deviceId);
+      setPerspective('sync');
+      setSyncDeviceId(initialDeviceNav.deviceId);
+      setDevFilter('present');
       setSelectedPins([]);
     }
   }, [initialDeviceNav]);
@@ -187,14 +182,17 @@ export function UsersView({
 
   const applyPerspective = (next: PerspectiveKey, targetDevId?: string) => {
     setPerspective(next);
-    if (targetDevId) {
-      setActiveDeviceId(targetDevId);
+    if (targetDevId !== undefined) {
+      setSyncDeviceId(targetDevId);
+      if (targetDevId !== '') {
+        setDevFilter('present');
+      }
     }
     setSelectedPins([]);
   };
 
   const switchPerspective = (next: PerspectiveKey, targetDevId?: string) => {
-    if (next === perspective && (!targetDevId || targetDevId === activeDeviceId)) {
+    if (next === perspective && (targetDevId === undefined || targetDevId === syncDeviceId)) {
       return;
     }
     if (inspectedPin && drawerDirty) {
@@ -216,7 +214,10 @@ export function UsersView({
       setInspectedPin(action.pin);
     } else if (action.type === 'jump_device') {
       setInspectedPin(null);
-      applyPerspective('device', action.deviceId);
+      applyPerspective('sync', action.deviceId);
+    } else if (action.type === 'sync_device') {
+      setInspectedPin(null);
+      applySyncDevice(action.deviceId);
     } else if (action.type === 'perspective') {
       setInspectedPin(null);
       applyPerspective(action.next, action.targetDevId);
@@ -253,7 +254,7 @@ export function UsersView({
     }
     setPendingLeave(null);
     setInspectedPin(null);
-    applyPerspective('device', devId);
+    applyPerspective('sync', devId);
   };
 
   // ==================== Per-Device Stats ====================
@@ -304,6 +305,29 @@ export function UsersView({
     () => enabledDevices.filter((d) => perDeviceStats[d.id]?.hasSnapshot).length,
     [enabledDevices, perDeviceStats]
   );
+
+  const applySyncDevice = (nextDevId: string) => {
+    if (!syncDeviceId && nextDevId) {
+      if (diffFilter === 'pull' || diffFilter === 'push' || diffFilter === 'resigned') {
+        setDevFilter(diffFilter);
+      } else {
+        setDevFilter((perDeviceStats[nextDevId]?.diff || 0) > 0 ? 'diff' : 'present');
+      }
+    }
+    setSyncDeviceId(nextDevId);
+    setSelectedPins([]);
+  };
+
+  const selectSyncDevice = (nextDevId: string) => {
+    if (nextDevId === syncDeviceId) return;
+    if (inspectedPin && drawerDirty) {
+      setPendingLeave({ type: 'sync_device', deviceId: nextDevId });
+      return;
+    }
+    setPendingLeave(null);
+    setInspectedPin(null);
+    applySyncDevice(nextDevId);
+  };
 
   // ==================== Row Presence & Diff Summary ====================
   const summarizeRowAcrossDevices = (row: MergedUserRow) => {
@@ -391,31 +415,20 @@ export function UsersView({
     });
   }, [localAllRows, localFilter, localDeviceFilter, enabledDevices, filterDept, deferredQuery]);
 
-  // 2. Real Inconsistencies / Reconciliation rows (Tab 2)
+  // 2a. All-devices aggregated reconciliation rows (sync view, '' selected)
   const diffFilteredRows = useMemo(() => {
     return (matrix.rows || []).filter((r) => {
-      if (diffDeviceFilter) {
-        const cell = r.devices?.[diffDeviceFilter];
-        const st = cell?.syncStatus || 'no_snapshot';
-        if (diffFilter === 'diff' && st !== 'need_push' && st !== 'need_pull' && st !== 'both' && st !== 'resigned_present') {
-          return false;
-        }
-        if (diffFilter === 'push' && st !== 'need_push' && st !== 'both') return false;
-        if (diffFilter === 'pull' && st !== 'need_pull' && st !== 'both') return false;
-        if (diffFilter === 'resigned' && st !== 'resigned_present') return false;
-      } else {
-        if (diffFilter === 'diff' && !r.hasDiff && !r.hasPendingPush && !r.hasPendingPull && !r.hasResignedInDev) {
-          return false;
-        }
-        if (diffFilter === 'push' && !r.hasPendingPush) return false;
-        if (diffFilter === 'pull' && !r.hasPendingPull) return false;
-        if (diffFilter === 'resigned' && !r.hasResignedInDev) return false;
+      if (diffFilter === 'diff' && !r.hasDiff && !r.hasPendingPush && !r.hasPendingPull && !r.hasResignedInDev) {
+        return false;
       }
+      if (diffFilter === 'push' && !r.hasPendingPush) return false;
+      if (diffFilter === 'pull' && !r.hasPendingPull) return false;
+      if (diffFilter === 'resigned' && !r.hasResignedInDev) return false;
       return matchSearchAndDept(r);
     });
-  }, [matrix.rows, diffFilter, diffDeviceFilter, filterDept, deferredQuery]);
+  }, [matrix.rows, diffFilter, filterDept, deferredQuery]);
 
-  // 3. Single-Device Roster rows (Tab 3)
+  // 2b. Single-device roster & side-by-side comparison rows (sync view, specific device selected)
   const activeDevAllRows = useMemo(() => {
     if (!activeDevice) return [];
     return (matrix.rows || []).filter(
@@ -429,7 +442,10 @@ export function UsersView({
       const cell = r.devices?.[activeDevice.id];
       const st = cell?.syncStatus || 'no_snapshot';
       if (devFilter === 'present' && !cell?.present) return false;
-      if (devFilter === 'not_assigned' && !(r.inMaster && !cell?.present && r.workStatus !== 'resigned')) return false;
+      if (devFilter === 'not_assigned' && st !== 'not_assigned') return false;
+      if (devFilter === 'diff' && st !== 'need_push' && st !== 'need_pull' && st !== 'both' && st !== 'resigned_present') {
+        return false;
+      }
       if (devFilter === 'push' && st !== 'need_push' && st !== 'both') return false;
       if (devFilter === 'pull' && st !== 'need_pull' && st !== 'both') return false;
       if (devFilter === 'resigned' && st !== 'resigned_present') return false;
@@ -612,7 +628,12 @@ export function UsersView({
   };
 
   // ==================== Manual-Device Push / Pull / Delete Modals ====================
-  const openMultiPushModal = (opts?: { pins?: string[]; preselectDeviceIds?: string[]; ignoreSelection?: boolean }) => {
+  const openMultiPushModal = (opts?: {
+    pins?: string[];
+    preselectDeviceIds?: string[];
+    scopeDeviceIds?: string[];
+    ignoreSelection?: boolean;
+  }) => {
     if (connectedDeviceIds.length === 0) {
       onNotify('error', '当前没有已连接的考勤机，请点击右上角设备胶囊连接后再上传');
       return;
@@ -622,8 +643,18 @@ export function UsersView({
     const sourcePins = opts?.pins && opts.pins.length > 0 ? opts.pins : opts?.ignoreSelection ? [] : selectedPins;
     const explicitPins = sourcePins.filter((p) => masterSet.has(p));
 
+    const scopeIds = opts?.scopeDeviceIds && opts.scopeDeviceIds.length > 0 ? opts.scopeDeviceIds : null;
     const allActivePins = localAllRows.filter((r) => r.workStatus !== 'resigned').map((r) => r.pin);
-    const pendingPins = localAllRows.filter((r) => r.hasPendingPush).map((r) => r.pin);
+    const pendingPins = localAllRows
+      .filter((r) => {
+        if (r.workStatus === 'resigned') return false;
+        if (!scopeIds) return r.hasPendingPush;
+        return scopeIds.some((id) => {
+          const st = r.devices?.[id]?.syncStatus;
+          return st === 'need_push' || st === 'both';
+        });
+      })
+      .map((r) => r.pin);
 
     let pins = explicitPins;
     let allowScopeToggle = false;
@@ -798,6 +829,7 @@ export function UsersView({
   const openMultiDeleteModal = (opts?: {
     pins?: string[];
     preselectDeviceIds?: string[];
+    scopeDeviceIds?: string[];
     ignoreSelection?: boolean;
   }) => {
     if (connectedDeviceIds.length === 0) {
@@ -807,7 +839,14 @@ export function UsersView({
 
     let pins = opts?.pins && opts.pins.length > 0 ? opts.pins : opts?.ignoreSelection ? [] : selectedPins;
     if (pins.length === 0) {
-      pins = (matrix.rows || []).filter((r) => r.hasResignedInDev).map((r) => r.pin);
+      const scopeIds = opts?.scopeDeviceIds && opts.scopeDeviceIds.length > 0 ? opts.scopeDeviceIds : null;
+      pins = (matrix.rows || [])
+        .filter((r) =>
+          scopeIds
+            ? scopeIds.some((id) => r.devices?.[id]?.syncStatus === 'resigned_present')
+            : r.hasResignedInDev
+        )
+        .map((r) => r.pin);
     }
     if (pins.length === 0) {
       onNotify('info', '暂无可从考勤机清理的离职残留员工，请先勾选人员');
@@ -940,12 +979,7 @@ export function UsersView({
 
   const activeStats = activeDevice ? perDeviceStats[activeDevice.id] : null;
   const activeConnected = activeDevice ? !!statuses[activeDevice.id]?.connected : false;
-  const bulkPreselectDevices =
-    perspective === 'diff' && diffDeviceFilter
-      ? [diffDeviceFilter]
-      : perspective === 'device' && activeDevice
-        ? [activeDevice.id]
-        : [];
+  const bulkPreselectDevices = perspective === 'sync' && activeDevice ? [activeDevice.id] : [];
 
   return (
     <>
@@ -968,27 +1002,15 @@ export function UsersView({
             <button
               type="button"
               role="tab"
-              aria-selected={perspective === 'diff'}
-              className={perspective === 'diff' ? 'active' : ''}
-              onClick={() => switchPerspective('diff')}
+              aria-selected={perspective === 'sync'}
+              className={perspective === 'sync' ? 'active' : ''}
+              onClick={() => switchPerspective('sync')}
             >
               <Layers size={13} />
-              人员比对
+              考勤机比对
               {(matrix.diffUsers || 0) > 0 && (
                 <span className="topbar-tab-count warn">{matrix.diffUsers}</span>
               )}
-            </button>
-
-            <button
-              type="button"
-              role="tab"
-              aria-selected={perspective === 'device'}
-              className={perspective === 'device' ? 'active' : ''}
-              onClick={() => switchPerspective('device')}
-            >
-              <MonitorSmartphone size={13} />
-              单机名单
-              <span className="topbar-tab-count">{enabledDevices.length}</span>
             </button>
           </div>,
           topbarCenterEl
@@ -1002,8 +1024,23 @@ export function UsersView({
                 <UserPlus size={13} /> 新增员工
               </button>
             )}
-            {perspective === 'diff' &&
-              (connectedDeviceIds.length === 0 ? (
+            {perspective === 'sync' &&
+              (activeDevice ? (
+                activeConnected ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={busy}
+                    onClick={() => handleScanDevices([activeDevice.id])}
+                  >
+                    <RefreshCw size={13} className={busy ? 'spin' : ''} /> 刷新本机
+                  </button>
+                ) : (
+                  <button type="button" className="btn btn-primary btn-sm" onClick={onOpenDevicePopover}>
+                    <Plug size={13} /> 连接考勤机 <ChevronDown size={12} />
+                  </button>
+                )
+              ) : connectedDeviceIds.length === 0 ? (
                 <button type="button" className="btn btn-primary btn-sm" onClick={onOpenDevicePopover}>
                   <Plug size={13} /> 连接考勤机 <ChevronDown size={12} />
                 </button>
@@ -1012,34 +1049,10 @@ export function UsersView({
                   type="button"
                   className="btn btn-primary btn-sm"
                   disabled={busy}
-                  onClick={() =>
-                    handleScanDevices(
-                      diffDeviceFilter && statuses[diffDeviceFilter]?.connected
-                        ? [diffDeviceFilter]
-                        : connectedDeviceIds
-                    )
-                  }
+                  onClick={() => handleScanDevices(connectedDeviceIds)}
                 >
                   <RefreshCw size={13} className={busy ? 'spin' : ''} />
-                  {diffDeviceFilter && statuses[diffDeviceFilter]?.connected
-                    ? `刷新 ${shortDeviceName(enabledDevices.find((d) => d.id === diffDeviceFilter)?.name || '')}`
-                    : `刷新已连接 (${connectedDeviceIds.length})`}
-                </button>
-              ))}
-            {perspective === 'device' &&
-              activeDevice &&
-              (activeConnected ? (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={busy}
-                  onClick={() => handleScanDevices([activeDevice.id])}
-                >
-                  <RefreshCw size={13} className={busy ? 'spin' : ''} /> 刷新本机
-                </button>
-              ) : (
-                <button type="button" className="btn btn-sm" onClick={onOpenDevicePopover}>
-                  <Plug size={13} /> 连接考勤机 <ChevronDown size={12} />
+                  刷新已连接 ({connectedDeviceIds.length})
                 </button>
               ))}
           </>,
@@ -1096,9 +1109,11 @@ export function UsersView({
 
               <div className="toolbar-row" style={{ gap: 6, flexShrink: 0 }}>
                 {connectedDeviceIds.length === 0 ? (
-                  <button type="button" className="btn btn-sm" onClick={onOpenDevicePopover}>
-                    <Plug size={13} /> 连接考勤机 <ChevronDown size={12} />
-                  </button>
+                  localStats.total > 0 && (
+                    <button type="button" className="btn btn-sm" onClick={onOpenDevicePopover}>
+                      <Plug size={13} /> 连接考勤机 <ChevronDown size={12} />
+                    </button>
+                  )
                 ) : (
                   <button
                     type="button"
@@ -1458,349 +1473,133 @@ export function UsersView({
         </>
       )}
 
-      {/* ==================== TAB 2: 人员比对 ==================== */}
-      {perspective === 'diff' && (
-        <>
-          <div className="card logs-control-card">
-            <div className="logs-control-row">
-              <div className="toolbar-row" style={{ gap: 8 }}>
-                <span className="logs-row-label">聚焦设备</span>
-                <select
-                  className="select"
-                  aria-label="按设备筛选比对差异"
-                  value={diffDeviceFilter}
-                  onChange={(e) => setDiffDeviceFilter(e.target.value)}
-                >
-                  <option value="">全部考勤机 ({enabledDevices.length} 台)</option>
-                  {enabledDevices.map((d) => {
-                    const st = perDeviceStats[d.id];
-                    const conn = statuses[d.id]?.connected;
-                    return (
-                      <option key={d.id} value={d.id}>
-                        {conn ? '● ' : '○ '}
-                        {shortDeviceName(d.name)}
-                        {st?.hasSnapshot ? ` (${st.diff > 0 ? `${st.diff} 差异` : '一致'})` : ' (未扫描)'}
-                      </option>
-                    );
-                  })}
-                </select>
-
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={busy || connectedDeviceIds.length === 0}
-                  onClick={() =>
-                    openMultiPullModal({
-                      preselectDeviceIds: diffDeviceFilter ? [diffDeviceFilter] : [],
-                      forceAll: true,
-                    })
-                  }
-                >
-                  <ArrowDownToLine size={13} /> 从考勤机拉取
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={busy || connectedDeviceIds.length === 0 || (matrix.pendingPushCount || 0) === 0}
-                  onClick={() =>
-                    openMultiPushModal({
-                      preselectDeviceIds: diffDeviceFilter ? [diffDeviceFilter] : [],
-                      ignoreSelection: true,
-                    })
-                  }
-                >
-                  <ArrowUpFromLine size={13} /> 上传待更新到考勤机
-                </button>
-
-                {(matrix.resignedInDev || 0) > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    style={{ color: 'var(--danger)' }}
-                    disabled={busy || connectedDeviceIds.length === 0}
-                    onClick={() =>
-                      openMultiDeleteModal({
-                        preselectDeviceIds: diffDeviceFilter ? [diffDeviceFilter] : [],
-                        ignoreSelection: true,
-                      })
-                    }
-                  >
-                    <Trash2 size={13} /> 清理离职残留 ({matrix.resignedInDev})
-                  </button>
-                )}
-              </div>
-
-              <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
-                已扫描 {scannedDeviceCount}/{enabledDevices.length} 台
-              </span>
-            </div>
-
-            <div className="logs-control-row">
-              <div className="toolbar-row" style={{ flex: 1 }}>
-                <div className="search-box">
-                  <Search size={14} />
-                  <input
-                    data-view-search="true"
-                    className="input"
-                    placeholder="搜索工号 / 姓名 / 部门 / 卡号..."
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                </div>
-
-                <div className="segmented" role="group" aria-label="人员比对筛选">
-                  <button type="button" className={diffFilter === 'diff' ? 'active' : ''} onClick={() => setDiffFilter('diff')}>
-                    全部差异 ({matrix.diffUsers || 0})
-                  </button>
-                  <button type="button" className={diffFilter === 'pull' ? 'active' : ''} onClick={() => setDiffFilter('pull')}>
-                    ↓ 待拉取 ({matrix.pendingPullCount || 0})
-                  </button>
-                  <button type="button" className={diffFilter === 'push' ? 'active' : ''} onClick={() => setDiffFilter('push')}>
-                    ↑ 待更新 ({matrix.pendingPushCount || 0})
-                  </button>
-                  <button type="button" className={diffFilter === 'resigned' ? 'active' : ''} onClick={() => setDiffFilter('resigned')}>
-                    ✕ 离职残留 ({matrix.resignedInDev || 0})
-                  </button>
-                </div>
-
-                {showDeptColumn && (
-                  <select className="select" aria-label="按部门筛选" value={filterDept} onChange={(e) => setFilterDept(e.target.value)}>
-                    <option value="">全部部门</option>
-                    {(matrix.departments || []).map((dept) => (
-                      <option key={dept} value={dept}>{dept}</option>
-                    ))}
-                  </select>
-                )}
-
-                <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-muted)' }}>
-                  显示 <strong style={{ color: 'var(--text-primary)' }}>{diffFilteredRows.length}</strong> 人
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="table-card">
-            {diffFilteredRows.length === 0 ? (
-              <div className="empty-state">
-                <CheckCircle2 size={34} style={{ color: 'var(--success)' }} />
-                <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  {!query && !filterDept ? '已扫描考勤机上的现有人员信息均已比对一致' : '没有符合筛选条件的记录'}
-                </div>
-                <div style={{ fontSize: 12.5 }}>
-                  {scannedDeviceCount < enabledDevices.length
-                    ? `还有 ${enabledDevices.length - scannedDeviceCount} 台设备尚未扫描，连接后点击右上角「刷新已连接」即可比对。`
-                    : '回到「本地人员库」可随时手动向指定考勤机上传新员工或拉取名单。'}
-                </div>
-              </div>
-            ) : (
-              <div
-                tabIndex={0}
-                role="region"
-                aria-label="人员比对列表"
-                className={`table-wrapper ${selectedPins.length > 0 ? 'has-bulk-bar' : ''}`}
-              >
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 34 }}>
-                        <input
-                          type="checkbox"
-                          aria-label="全选当前列表"
-                          checked={
-                            diffFilteredRows.length > 0 &&
-                            diffFilteredRows.every((r) => selectedPins.includes(r.pin))
-                          }
-                          onChange={() => toggleSelectAll(diffFilteredRows)}
-                        />
-                      </th>
-                      <th className="cell-nowrap" style={{ width: 72 }}>工号</th>
-                      <th style={{ width: 225, minWidth: 200 }}>本地人员主库（基准）</th>
-                      <th>存在差异的考勤机</th>
-                      <th className="cell-nowrap" style={{ width: 126, textAlign: 'right' }}>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {diffFilteredRows.map((row) => {
-                      const sum = summarizeRowAcrossDevices(row);
-                      const isInspected = inspectedPin === row.pin;
-                      return (
-                        <tr
-                          key={row.pin}
-                          className={`row-clickable ${isInspected ? 'row-inspected' : ''}`}
-                          onClick={() => openInspector(row.pin, 'devices')}
-                        >
-                          <td onClick={(e) => e.stopPropagation()}>
-                            <input
-                              type="checkbox"
-                              aria-label={`勾选工号 ${row.pin}`}
-                              checked={selectedPins.includes(row.pin)}
-                              onChange={() => toggleSelect(row.pin)}
-                            />
-                          </td>
-                          <td className="mono cell-nowrap" style={{ fontWeight: 600 }}>{row.pin}</td>
-                          <td>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                <span style={{ fontWeight: 600 }}>
-                                  {row.primaryName || <span style={{ color: 'var(--text-muted)' }}>（无姓名）</span>}
-                                </span>
-                                {!row.inMaster && <span className="badge badge-warn">未入主库</span>}
-                                {row.workStatus === 'resigned' && <span className="badge badge-danger">离职</span>}
-                                {row.department && (
-                                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{row.department}</span>
-                                )}
-                              </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--text-muted)' }}>
-                                <span>{row.hasLocalFace ? '主库有人脸' : '无主库人脸'}</span>
-                                <span>指纹×{row.masterFpCount || 0}</span>
-                                {row.card && <span className="mono">卡:{row.card}</span>}
-                              </div>
-                            </div>
-                          </td>
-                          <td>
-                            <div className="diff-device-chips">
-                              {sum.diffDevices.map(({ dev, status, detail }) => {
-                                const cls =
-                                  status === 'resigned_present'
-                                    ? 'badge-danger'
-                                    : status === 'need_push'
-                                      ? 'badge-info'
-                                      : 'badge-warn';
-                                const icon =
-                                  status === 'resigned_present'
-                                    ? '✕'
-                                    : status === 'need_push'
-                                      ? '↑'
-                                      : status === 'need_pull'
-                                        ? '↓'
-                                        : '⇅';
-                                return (
-                                  <button
-                                    key={dev.id}
-                                    type="button"
-                                    className={`badge ${cls} diff-chip-btn`}
-                                    title={`${dev.name}：${detail || status}（点击查看并处理）`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      openInspector(row.pin, 'devices');
-                                    }}
-                                  >
-                                    {icon} {shortDeviceName(dev.name)}
-                                    {detail ? ` · ${detail.split('、')[0]}` : ''}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </td>
-                          <td className="cell-nowrap" style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
-                            <div className="row-actions">
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => openInspector(row.pin, 'devices')}
-                              >
-                                查看处理
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost"
-                                title="在抽屉中编辑本地主库档案"
-                                onClick={() => openInspector(row.pin, 'profile')}
-                              >
-                                <Pencil size={13} />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </>
-      )}
-
-      {/* ==================== TAB 3: 单机名单 ==================== */}
-      {perspective === 'device' && activeDevice && activeStats && (
+      {/* ==================== TAB 2: 考勤机比对（全部差异汇总 + 单机左右对照） ==================== */}
+      {perspective === 'sync' && (
         <>
           <div className="card logs-control-card">
             <div className="logs-control-row" style={{ gap: 10 }}>
               <div className="toolbar-row" style={{ gap: 8 }}>
+                <span className="logs-row-label">考勤机</span>
                 <select
                   className="select"
-                  aria-label="选择要查看的考勤机"
-                  style={{ fontWeight: 600, minWidth: 250 }}
-                  value={activeDevice.id}
-                  onChange={(e) => {
-                    setActiveDeviceId(e.target.value);
-                    setSelectedPins([]);
-                  }}
+                  aria-label="选择全部或单台考勤机进行比对"
+                  style={{ fontWeight: activeDevice ? 600 : undefined, minWidth: 235 }}
+                  value={activeDevice?.id || ''}
+                  onChange={(e) => selectSyncDevice(e.target.value)}
                 >
+                  <option value="">全部考勤机 ({enabledDevices.length} 台 · 差异汇总)</option>
                   {enabledDevices.map((d) => {
                     const st = perDeviceStats[d.id];
                     const conn = statuses[d.id]?.connected;
+                    const summary = st?.hasSnapshot
+                      ? `${st.present} 人 · ${st.diff > 0 ? `${st.diff} 差异` : '一致'}`
+                      : '未扫描';
                     return (
                       <option key={d.id} value={d.id}>
                         {conn ? '● ' : '○ '}
-                        {shortDeviceName(d.name)} · {d.ip}
-                        {st?.hasSnapshot ? ` · ${st.present} 人` : ' · 未扫描'}
+                        {shortDeviceName(d.name)} ({summary})
                       </option>
                     );
                   })}
                 </select>
 
-                <span className={`status-plain ${activeConnected ? 'ok' : 'muted'}`}>
-                  <span className="status-plain-dot" />
-                  {activeConnected ? '在线' : '离线'}
-                </span>
-
-                {!activeConnected && (
-                  <button type="button" className="btn btn-sm" onClick={onOpenDevicePopover}>
-                    <Plug size={12} /> 连接 <ChevronDown size={12} />
-                  </button>
+                {activeDevice && (
+                  <span className={`status-plain ${activeConnected ? 'ok' : 'muted'}`}>
+                    <span className="status-plain-dot" />
+                    {activeConnected ? '在线' : '离线'}
+                  </span>
                 )}
               </div>
 
               <div className="toolbar-row" style={{ gap: 6, flexShrink: 0 }}>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy || !activeConnected}
-                  onClick={() =>
-                    openMultiPullModal({
-                      preselectDeviceIds: [activeDevice.id],
-                      forceAll: true,
-                    })
-                  }
-                  title={activeConnected ? `从 ${activeDevice.name} 全量拉取人员资料、指纹和人脸到本地主库` : '请先连接该考勤机'}
-                >
-                  <ArrowDownToLine size={13} /> 从本机拉取
-                </button>
+                {activeDevice && activeStats ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || !activeConnected}
+                      onClick={() =>
+                        openMultiPullModal({
+                          preselectDeviceIds: [activeDevice.id],
+                          forceAll: true,
+                        })
+                      }
+                      title={activeConnected ? `从 ${activeDevice.name} 拉取人员资料、指纹和人脸到本地主库` : '请先连接该考勤机'}
+                    >
+                      <ArrowDownToLine size={13} /> 从本机拉取
+                    </button>
 
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={busy || !activeConnected || localStats.active === 0}
-                  onClick={() => openMultiPushModal({ preselectDeviceIds: [activeDevice.id], ignoreSelection: true })}
-                  title={activeConnected ? `将本地待更新或全部在职员工上传到 ${activeDevice.name}` : '请先连接该考勤机'}
-                >
-                  <ArrowUpFromLine size={13} /> 上传到本机
-                </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || !activeConnected || localStats.active === 0}
+                      onClick={() =>
+                        openMultiPushModal({
+                          preselectDeviceIds: [activeDevice.id],
+                          scopeDeviceIds: [activeDevice.id],
+                          ignoreSelection: true,
+                        })
+                      }
+                      title={activeConnected ? `将本地待更新或全部在职员工上传到 ${activeDevice.name}` : '请先连接该考勤机'}
+                    >
+                      <ArrowUpFromLine size={13} /> 上传到本机
+                    </button>
 
-                {activeStats.resigned > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    style={{ color: 'var(--danger)' }}
-                    disabled={busy || !activeConnected}
-                    onClick={() => openMultiDeleteModal({ preselectDeviceIds: [activeDevice.id], ignoreSelection: true })}
-                    title={activeConnected ? `从 ${activeDevice.name} 清理离职残留人员（保留本地主库）` : '请先连接该考勤机'}
-                  >
-                    <Trash2 size={13} /> 清理离职残留 ({activeStats.resigned})
-                  </button>
+                    {activeStats.resigned > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ color: 'var(--danger)' }}
+                        disabled={busy || !activeConnected}
+                        onClick={() =>
+                          openMultiDeleteModal({
+                            preselectDeviceIds: [activeDevice.id],
+                            scopeDeviceIds: [activeDevice.id],
+                            ignoreSelection: true,
+                          })
+                        }
+                        title={activeConnected ? `从 ${activeDevice.name} 清理离职残留人员（保留本地主库）` : '请先连接该考勤机'}
+                      >
+                        <Trash2 size={13} /> 清理离职残留 ({activeStats.resigned})
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || connectedDeviceIds.length === 0}
+                      onClick={() => openMultiPullModal({ forceAll: true })}
+                    >
+                      <ArrowDownToLine size={13} /> 从考勤机拉取
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || connectedDeviceIds.length === 0 || (matrix.pendingPushCount || 0) === 0}
+                      onClick={() => openMultiPushModal({ ignoreSelection: true })}
+                    >
+                      <ArrowUpFromLine size={13} /> 上传待更新到考勤机
+                    </button>
+
+                    {(matrix.resignedInDev || 0) > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ color: 'var(--danger)' }}
+                        disabled={busy || connectedDeviceIds.length === 0}
+                        onClick={() => openMultiDeleteModal({ ignoreSelection: true })}
+                      >
+                        <Trash2 size={13} /> 清理离职残留 ({matrix.resignedInDev})
+                      </button>
+                    )}
+
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0, marginLeft: 4 }}>
+                      已扫描 {scannedDeviceCount}/{enabledDevices.length} 台
+                    </span>
+                  </>
                 )}
               </div>
             </div>
@@ -1818,26 +1617,43 @@ export function UsersView({
                   />
                 </div>
 
-                <div className="segmented" role="group" aria-label="单机名单筛选">
-                  <button type="button" className={devFilter === 'present' ? 'active' : ''} onClick={() => setDevFilter('present')}>
-                    本机已有 ({activeStats.present})
-                  </button>
-                  <button type="button" className={devFilter === 'not_assigned' ? 'active' : ''} onClick={() => setDevFilter('not_assigned')}>
-                    未在本机 ({activeStats.notAssigned})
-                  </button>
-                  <button type="button" className={devFilter === 'pull' ? 'active' : ''} onClick={() => setDevFilter('pull')}>
-                    ↓ 待拉取 ({activeStats.pull})
-                  </button>
-                  <button type="button" className={devFilter === 'push' ? 'active' : ''} onClick={() => setDevFilter('push')}>
-                    ↑ 待更新 ({activeStats.push})
-                  </button>
-                  <button type="button" className={devFilter === 'resigned' ? 'active' : ''} onClick={() => setDevFilter('resigned')}>
-                    ✕ 离职残留 ({activeStats.resigned})
-                  </button>
-                  <button type="button" className={devFilter === 'all' ? 'active' : ''} onClick={() => setDevFilter('all')}>
-                    全部 ({activeDevAllRows.length})
-                  </button>
-                </div>
+                {activeDevice && activeStats ? (
+                  <div className="segmented" role="group" aria-label="单机考勤机筛选">
+                    <button type="button" className={devFilter === 'present' ? 'active' : ''} onClick={() => setDevFilter('present')}>
+                      本机已有 ({activeStats.present})
+                    </button>
+                    <button type="button" className={devFilter === 'not_assigned' ? 'active' : ''} onClick={() => setDevFilter('not_assigned')}>
+                      未在本机 ({activeStats.notAssigned})
+                    </button>
+                    <button type="button" className={devFilter === 'diff' ? 'active' : ''} onClick={() => setDevFilter('diff')}>
+                      有差异 ({activeStats.diff})
+                    </button>
+                    <button type="button" className={devFilter === 'pull' ? 'active' : ''} onClick={() => setDevFilter('pull')}>
+                      ↓ 待拉取 ({activeStats.pull})
+                    </button>
+                    <button type="button" className={devFilter === 'push' ? 'active' : ''} onClick={() => setDevFilter('push')}>
+                      ↑ 待更新 ({activeStats.push})
+                    </button>
+                    <button type="button" className={devFilter === 'resigned' ? 'active' : ''} onClick={() => setDevFilter('resigned')}>
+                      ✕ 离职残留 ({activeStats.resigned})
+                    </button>
+                  </div>
+                ) : (
+                  <div className="segmented" role="group" aria-label="考勤机差异筛选">
+                    <button type="button" className={diffFilter === 'diff' ? 'active' : ''} onClick={() => setDiffFilter('diff')}>
+                      全部差异 ({matrix.diffUsers || 0})
+                    </button>
+                    <button type="button" className={diffFilter === 'pull' ? 'active' : ''} onClick={() => setDiffFilter('pull')}>
+                      ↓ 待拉取 ({matrix.pendingPullCount || 0})
+                    </button>
+                    <button type="button" className={diffFilter === 'push' ? 'active' : ''} onClick={() => setDiffFilter('push')}>
+                      ↑ 待更新 ({matrix.pendingPushCount || 0})
+                    </button>
+                    <button type="button" className={diffFilter === 'resigned' ? 'active' : ''} onClick={() => setDiffFilter('resigned')}>
+                      ✕ 离职残留 ({matrix.resignedInDev || 0})
+                    </button>
+                  </div>
+                )}
 
                 {showDeptColumn && (
                   <select className="select" aria-label="按部门筛选" value={filterDept} onChange={(e) => setFilterDept(e.target.value)}>
@@ -1849,252 +1665,423 @@ export function UsersView({
                 )}
 
                 <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-muted)' }}>
-                  显示 <strong style={{ color: 'var(--text-primary)' }}>{activeDevFilteredRows.length}</strong> 人
+                  显示{' '}
+                  <strong style={{ color: 'var(--text-primary)' }}>
+                    {activeDevice ? activeDevFilteredRows.length : diffFilteredRows.length}
+                  </strong>{' '}
+                  人
                 </span>
               </div>
             </div>
           </div>
 
-          {activeConnected && !activeStats.hasSnapshot && !dismissedScanHintDevs[activeDevice.id] && (
-            <div className="notice-bar info" role="status">
-              <span>
-                尚未扫描 <strong>{shortDeviceName(activeDevice.name)}</strong> 的机上人员名单。请点击「立即扫描本机」读取名单（只读操作）。
-              </span>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => handleScanDevices([activeDevice.id])}>
-                  <RefreshCw size={13} /> 立即扫描本机
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  aria-label="关闭扫描提示"
-                  title="关闭本次提示"
-                  onClick={() => setDismissedScanHintDevs((prev) => ({ ...prev, [activeDevice.id]: true }))}
-                >
-                  <X size={13} />
-                </button>
-              </span>
-            </div>
-          )}
-
-          <div className="table-card">
-            {activeDevFilteredRows.length === 0 ? (
-              <div className="empty-state">
-                <Users size={34} />
-                <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  当前筛选下没有记录
+          {activeDevice && activeStats ? (
+            <>
+              {activeConnected && !activeStats.hasSnapshot && !dismissedScanHintDevs[activeDevice.id] && (
+                <div className="notice-bar info" role="status">
+                  <span>
+                    尚未扫描 <strong>{shortDeviceName(activeDevice.name)}</strong> 的机上人员名单。请点击「立即扫描本机」读取名单（只读操作）。
+                  </span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={() => handleScanDevices([activeDevice.id])}>
+                      <RefreshCw size={13} /> 立即扫描本机
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      aria-label="关闭扫描提示"
+                      title="关闭本次提示"
+                      onClick={() => setDismissedScanHintDevs((prev) => ({ ...prev, [activeDevice.id]: true }))}
+                    >
+                      <X size={13} />
+                    </button>
+                  </span>
                 </div>
-                <div style={{ fontSize: 12.5 }}>
-                  可切换上方筛选标签，或点击右上角「刷新本机」读取该考勤机的最新名单。
-                </div>
-              </div>
-            ) : (
-              <div
-                tabIndex={0}
-                role="region"
-                aria-label="单机人员名单"
-                className={`table-wrapper ${selectedPins.length > 0 ? 'has-bulk-bar' : ''}`}
-              >
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th style={{ width: 34 }}>
-                        <input
-                          type="checkbox"
-                          aria-label="全选当前列表"
-                          checked={
-                            activeDevFilteredRows.length > 0 &&
-                            activeDevFilteredRows.every((r) => selectedPins.includes(r.pin))
-                          }
-                          onChange={() => toggleSelectAll(activeDevFilteredRows)}
-                        />
-                      </th>
-                      <th className="cell-nowrap" style={{ width: 72 }}>工号</th>
-                      <th style={{ minWidth: 220 }}>本地人员主库（基准）</th>
-                      <th style={{ width: 155 }}>与本机状态</th>
-                      <th style={{ minWidth: 220 }}>{shortDeviceName(activeDevice.name)} 机上现状</th>
-                      <th className="cell-nowrap" style={{ width: 136, textAlign: 'right' }}>单人操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activeDevFilteredRows.map((row) => {
-                      const cell = row.devices?.[activeDevice.id];
-                      const st = cell?.syncStatus || 'no_snapshot';
-                      const nameDiff = row.inMaster && cell?.present && row.primaryName && cell.name !== row.primaryName;
-                      const privDiff = row.inMaster && cell?.present && cell.privilege !== row.privilege;
-                      const fpMoreLocal = row.inMaster && cell?.present && (row.masterFpCount || 0) > (cell.fpCount || 0);
-                      const fpMoreDev = row.inMaster && cell?.present && (cell.fpCount || 0) > (row.masterFpCount || 0);
-                      const faceMoreLocal = row.inMaster && cell?.present && row.hasLocalFace && !cell.hasFace;
-                      const faceMoreDev = row.inMaster && cell?.present && !row.hasLocalFace && cell.hasFace;
-                      const isInspected = inspectedPin === row.pin;
+              )}
 
-                      return (
-                        <tr
-                          key={row.pin}
-                          className={`row-clickable ${isInspected ? 'row-inspected' : ''}`}
-                          onClick={() => openInspector(row.pin, 'profile')}
-                        >
-                          <td onClick={(e) => e.stopPropagation()}>
+              <div className="table-card">
+                {activeDevFilteredRows.length === 0 ? (
+                  <div className="empty-state">
+                    <Users size={34} />
+                    <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      当前筛选下没有记录
+                    </div>
+                    <div style={{ fontSize: 12.5 }}>
+                      可切换上方筛选标签，或点击右上角「刷新本机」读取该考勤机的最新名单。
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    tabIndex={0}
+                    role="region"
+                    aria-label="单机考勤机对比名单"
+                    className={`table-wrapper ${selectedPins.length > 0 ? 'has-bulk-bar' : ''}`}
+                  >
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th style={{ width: 34 }}>
                             <input
                               type="checkbox"
-                              aria-label={`勾选工号 ${row.pin}`}
-                              checked={selectedPins.includes(row.pin)}
-                              onChange={() => toggleSelect(row.pin)}
+                              aria-label="全选当前列表"
+                              checked={
+                                activeDevFilteredRows.length > 0 &&
+                                activeDevFilteredRows.every((r) => selectedPins.includes(r.pin))
+                              }
+                              onChange={() => toggleSelectAll(activeDevFilteredRows)}
                             />
-                          </td>
-                          <td className="mono cell-nowrap" style={{ fontWeight: 600 }}>{row.pin}</td>
+                          </th>
+                          <th className="cell-nowrap" style={{ width: 72 }}>工号</th>
+                          <th style={{ minWidth: 220 }}>本地人员主库（基准）</th>
+                          <th style={{ width: 155 }}>与本机状态</th>
+                          <th style={{ minWidth: 220 }}>{shortDeviceName(activeDevice.name)} 机上现状</th>
+                          <th className="cell-nowrap" style={{ width: 136, textAlign: 'right' }}>单人操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeDevFilteredRows.map((row) => {
+                          const cell = row.devices?.[activeDevice.id];
+                          const st = cell?.syncStatus || 'no_snapshot';
+                          const nameDiff = row.inMaster && cell?.present && row.primaryName && cell.name !== row.primaryName;
+                          const privDiff = row.inMaster && cell?.present && cell.privilege !== row.privilege;
+                          const fpDetails = row.inMaster && cell?.present ? cell.diffDetails || [] : [];
+                          const fpTemplateChanged = fpDetails.some((d) => d.includes('指纹模板'));
+                          const fpMoreLocal =
+                            row.inMaster &&
+                            cell?.present &&
+                            ((row.masterFpCount || 0) > (cell.fpCount || 0) ||
+                              fpDetails.some((d) => d.includes('待下发指纹')));
+                          const fpMoreDev =
+                            row.inMaster &&
+                            cell?.present &&
+                            ((cell.fpCount || 0) > (row.masterFpCount || 0) ||
+                              fpDetails.some((d) => d.includes('机器有新指纹')));
+                          const faceMoreLocal = row.inMaster && cell?.present && row.hasLocalFace && !cell.hasFace;
+                          const faceMoreDev = row.inMaster && cell?.present && !row.hasLocalFace && cell.hasFace;
+                          const isInspected = inspectedPin === row.pin;
 
-                          <td>
-                            {row.inMaster ? (
+                          return (
+                            <tr
+                              key={row.pin}
+                              className={`row-clickable ${isInspected ? 'row-inspected' : ''}`}
+                              onClick={() => openInspector(row.pin, 'profile')}
+                            >
+                              <td onClick={(e) => e.stopPropagation()}>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`勾选工号 ${row.pin}`}
+                                  checked={selectedPins.includes(row.pin)}
+                                  onChange={() => toggleSelect(row.pin)}
+                                />
+                              </td>
+                              <td className="mono cell-nowrap" style={{ fontWeight: 600 }}>{row.pin}</td>
+
+                              <td>
+                                {row.inMaster ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                      <span style={{ fontWeight: 600 }}>{row.primaryName || '（无姓名）'}</span>
+                                      {row.workStatus === 'resigned' && <span className="badge badge-danger">离职</span>}
+                                      {row.department && (
+                                        <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{row.department}</span>
+                                      )}
+                                      {row.privilege === 14 && <span className="badge badge-warn">管理员</span>}
+                                    </div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                      <span className={faceMoreLocal ? 'diff-field-changed' : ''}>
+                                        {row.hasLocalFace ? '人脸: 有' : '人脸: 无'}
+                                      </span>
+                                      <span className={fpMoreLocal || fpTemplateChanged ? 'diff-field-changed' : ''}>
+                                        指纹: {row.masterFpCount || 0} 枚
+                                      </span>
+                                      {row.card && <span className="mono">卡:{row.card}</span>}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span className="badge badge-warn">本地主库尚未收录</span>
+                                )}
+                              </td>
+
+                              <td>
+                                {st === 'synced' && (
+                                  <span className="status-plain ok">
+                                    <span className="status-plain-dot" /> 已注册 · 一致
+                                  </span>
+                                )}
+                                {st === 'not_assigned' && <span className="status-plain muted">未在此机</span>}
+                                {st === 'no_snapshot' && <span className="status-plain muted">未扫描</span>}
+                                {st === 'need_push' && (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                    <span className="badge badge-info" style={{ width: 'fit-content' }}>↑ 资料待更新</span>
+                                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                      {(cell?.diffDetails || []).join('、')}
+                                    </span>
+                                  </div>
+                                )}
+                                {st === 'need_pull' && (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                    <span className="badge badge-warn" style={{ width: 'fit-content' }}>↓ 待拉取</span>
+                                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                      {(cell?.diffDetails || []).join('、')}
+                                    </span>
+                                  </div>
+                                )}
+                                {st === 'both' && (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                    <span className="badge badge-warn" style={{ width: 'fit-content' }}>⇅ 双向有更新</span>
+                                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                                      {(cell?.diffDetails || []).join('、')}
+                                    </span>
+                                  </div>
+                                )}
+                                {st === 'resigned_present' && <span className="badge badge-danger">✕ 离职残留</span>}
+                              </td>
+
+                              <td>
+                                {cell?.present ? (
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                      <span style={{ fontWeight: 600 }} className={nameDiff ? 'diff-field-changed' : ''}>
+                                        {cell.name || '（无姓名）'}
+                                      </span>
+                                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }} className={privDiff ? 'diff-field-changed' : ''}>
+                                        {privilegeLabel(cell.privilege)}
+                                      </span>
+                                    </div>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                      <span className={faceMoreDev ? 'diff-field-new' : ''}>
+                                        {cell.hasFace ? '人脸: 有' : '人脸: 无'}
+                                      </span>
+                                      <span className={fpMoreDev ? 'diff-field-new' : fpTemplateChanged ? 'diff-field-changed' : ''}>
+                                        指纹: {cell.fpCount || 0} 枚
+                                      </span>
+                                      {cell.card && <span className="mono">卡:{cell.card}</span>}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                                    {st === 'no_snapshot' ? '—' : '未在此机注册'}
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="cell-nowrap" style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
+                                <div className="row-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-ghost"
+                                    title="在抽屉中编辑档案 / 清理单项生物特征"
+                                    onClick={() => openInspector(row.pin, 'profile')}
+                                  >
+                                    <Pencil size={13} />
+                                  </button>
+                                  {row.inMaster && row.workStatus !== 'resigned' && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      style={{ color: 'var(--accent)' }}
+                                      disabled={busy || !activeConnected}
+                                      title={
+                                        activeConnected
+                                          ? cell?.present
+                                            ? `将本地资料更新到 ${shortDeviceName(activeDevice.name)}`
+                                            : `将此员工添加到 ${shortDeviceName(activeDevice.name)}`
+                                          : '请先连接该考勤机'
+                                      }
+                                      onClick={() => openMultiPushModal({ pins: [row.pin], preselectDeviceIds: [activeDevice.id] })}
+                                    >
+                                      <ArrowUpFromLine size={13} />
+                                    </button>
+                                  )}
+                                  {cell?.present && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      style={{ color: 'var(--warn)' }}
+                                      disabled={busy || !activeConnected}
+                                      title={activeConnected ? `从 ${shortDeviceName(activeDevice.name)} 拉取到本地主库` : '请先连接该考勤机'}
+                                      onClick={() => openMultiPullModal({ pins: [row.pin], preselectDeviceIds: [activeDevice.id] })}
+                                    >
+                                      <ArrowDownToLine size={13} />
+                                    </button>
+                                  )}
+                                  {cell?.present && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      style={{ color: 'var(--danger)' }}
+                                      disabled={busy || !activeConnected}
+                                      title={activeConnected ? `从 ${shortDeviceName(activeDevice.name)} 移除` : '请先连接该考勤机'}
+                                      onClick={() => openMultiDeleteModal({ pins: [row.pin], preselectDeviceIds: [activeDevice.id] })}
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <div className="table-card">
+              {diffFilteredRows.length === 0 ? (
+                enabledDevices.length === 0 ? (
+                  <div className="empty-state">
+                    <Users size={34} />
+                    <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      尚未启用任何考勤机
+                    </div>
+                    <div style={{ fontSize: 12.5 }}>
+                      请先前往「考勤机管理」添加并启用考勤机，再连接扫描进行人员比对。
+                    </div>
+                  </div>
+                ) : (
+                  <div className="empty-state">
+                    <CheckCircle2 size={34} style={{ color: 'var(--success)' }} />
+                    <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {!query && !filterDept ? '已扫描考勤机上的现有人员信息均已比对一致' : '没有符合筛选条件的记录'}
+                    </div>
+                    <div style={{ fontSize: 12.5 }}>
+                      {scannedDeviceCount < enabledDevices.length
+                        ? `还有 ${enabledDevices.length - scannedDeviceCount} 台设备尚未扫描，连接后点击右上角「刷新已连接」即可比对。`
+                        : '可在上方下拉框选择单台考勤机查看完整机上名单，或回到「本地人员库」新增员工。'}
+                    </div>
+                  </div>
+                )
+              ) : (
+                <div
+                  tabIndex={0}
+                  role="region"
+                  aria-label="考勤机差异汇总列表"
+                  className={`table-wrapper ${selectedPins.length > 0 ? 'has-bulk-bar' : ''}`}
+                >
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: 34 }}>
+                          <input
+                            type="checkbox"
+                            aria-label="全选当前列表"
+                            checked={
+                              diffFilteredRows.length > 0 &&
+                              diffFilteredRows.every((r) => selectedPins.includes(r.pin))
+                            }
+                            onChange={() => toggleSelectAll(diffFilteredRows)}
+                          />
+                        </th>
+                        <th className="cell-nowrap" style={{ width: 72 }}>工号</th>
+                        <th style={{ width: 225, minWidth: 200 }}>本地人员主库（基准）</th>
+                        <th>存在差异的考勤机</th>
+                        <th className="cell-nowrap" style={{ width: 126, textAlign: 'right' }}>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {diffFilteredRows.map((row) => {
+                        const sum = summarizeRowAcrossDevices(row);
+                        const isInspected = inspectedPin === row.pin;
+                        return (
+                          <tr
+                            key={row.pin}
+                            className={`row-clickable ${isInspected ? 'row-inspected' : ''}`}
+                            onClick={() => openInspector(row.pin, 'devices')}
+                          >
+                            <td onClick={(e) => e.stopPropagation()}>
+                              <input
+                                type="checkbox"
+                                aria-label={`勾选工号 ${row.pin}`}
+                                checked={selectedPins.includes(row.pin)}
+                                onChange={() => toggleSelect(row.pin)}
+                              />
+                            </td>
+                            <td className="mono cell-nowrap" style={{ fontWeight: 600 }}>{row.pin}</td>
+                            <td>
                               <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                  <span style={{ fontWeight: 600 }}>{row.primaryName || '（无姓名）'}</span>
+                                  <span style={{ fontWeight: 600 }}>
+                                    {row.primaryName || <span style={{ color: 'var(--text-muted)' }}>（无姓名）</span>}
+                                  </span>
+                                  {!row.inMaster && <span className="badge badge-warn">未入主库</span>}
                                   {row.workStatus === 'resigned' && <span className="badge badge-danger">离职</span>}
                                   {row.department && (
                                     <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{row.department}</span>
                                   )}
-                                  {row.privilege === 14 && <span className="badge badge-warn">管理员</span>}
                                 </div>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                  <span className={faceMoreLocal ? 'diff-field-changed' : ''}>
-                                    {row.hasLocalFace ? '人脸: 有' : '人脸: 无'}
-                                  </span>
-                                  <span className={fpMoreLocal ? 'diff-field-changed' : ''}>
-                                    指纹: {row.masterFpCount || 0} 枚
-                                  </span>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--text-muted)' }}>
+                                  <span>{row.hasLocalFace ? '主库有人脸' : '无主库人脸'}</span>
+                                  <span>指纹×{row.masterFpCount || 0}</span>
                                   {row.card && <span className="mono">卡:{row.card}</span>}
                                 </div>
                               </div>
-                            ) : (
-                              <span className="badge badge-warn">本地主库尚未收录</span>
-                            )}
-                          </td>
-
-                          <td>
-                            {st === 'synced' && (
-                              <span className="status-plain ok">
-                                <span className="status-plain-dot" /> 已注册 · 一致
-                              </span>
-                            )}
-                            {st === 'not_assigned' && <span className="status-plain muted">未在此机</span>}
-                            {st === 'no_snapshot' && <span className="status-plain muted">未扫描</span>}
-                            {st === 'need_push' && (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                                <span className="badge badge-info" style={{ width: 'fit-content' }}>↑ 资料待更新</span>
-                                <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                                  {(cell?.diffDetails || []).join('、')}
-                                </span>
+                            </td>
+                            <td>
+                              <div className="diff-device-chips">
+                                {sum.diffDevices.map(({ dev, status, detail }) => {
+                                  const cls =
+                                    status === 'resigned_present'
+                                      ? 'badge-danger'
+                                      : status === 'need_push'
+                                        ? 'badge-info'
+                                        : 'badge-warn';
+                                  const icon =
+                                    status === 'resigned_present'
+                                      ? '✕'
+                                      : status === 'need_push'
+                                        ? '↑'
+                                        : status === 'need_pull'
+                                          ? '↓'
+                                          : '⇅';
+                                  return (
+                                    <button
+                                      key={dev.id}
+                                      type="button"
+                                      className={`badge ${cls} diff-chip-btn`}
+                                      title={`${dev.name}：${detail || status}（点击查看并处理）`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openInspector(row.pin, 'devices');
+                                      }}
+                                    >
+                                      {icon} {shortDeviceName(dev.name)}
+                                      {detail ? ` · ${detail.split('、')[0]}` : ''}
+                                    </button>
+                                  );
+                                })}
                               </div>
-                            )}
-                            {st === 'need_pull' && (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                                <span className="badge badge-warn" style={{ width: 'fit-content' }}>↓ 待拉取</span>
-                                <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                                  {(cell?.diffDetails || []).join('、')}
-                                </span>
-                              </div>
-                            )}
-                            {st === 'both' && (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                                <span className="badge badge-warn" style={{ width: 'fit-content' }}>⇅ 双向有更新</span>
-                                <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                                  {(cell?.diffDetails || []).join('、')}
-                                </span>
-                              </div>
-                            )}
-                            {st === 'resigned_present' && <span className="badge badge-danger">✕ 离职残留</span>}
-                          </td>
-
-                          <td>
-                            {cell?.present ? (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                                  <span style={{ fontWeight: 600 }} className={nameDiff ? 'diff-field-changed' : ''}>
-                                    {cell.name || '（无姓名）'}
-                                  </span>
-                                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }} className={privDiff ? 'diff-field-changed' : ''}>
-                                    {privilegeLabel(cell.privilege)}
-                                  </span>
-                                </div>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                  <span className={faceMoreDev ? 'diff-field-new' : ''}>
-                                    {cell.hasFace ? '人脸: 有' : '人脸: 无'}
-                                  </span>
-                                  <span className={fpMoreDev ? 'diff-field-new' : ''}>
-                                    指纹: {cell.fpCount || 0} 枚
-                                  </span>
-                                  {cell.card && <span className="mono">卡:{cell.card}</span>}
-                                </div>
-                              </div>
-                            ) : (
-                              <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                                {st === 'no_snapshot' ? '—' : '未在此机注册'}
-                              </span>
-                            )}
-                          </td>
-
-                          <td className="cell-nowrap" style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
-                            <div className="row-actions">
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost"
-                                title="在抽屉中编辑档案 / 清理单项生物特征"
-                                onClick={() => openInspector(row.pin, 'profile')}
-                              >
-                                <Pencil size={13} />
-                              </button>
-                              {row.inMaster && row.workStatus !== 'resigned' && (
+                            </td>
+                            <td className="cell-nowrap" style={{ textAlign: 'right' }} onClick={(e) => e.stopPropagation()}>
+                              <div className="row-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => openInspector(row.pin, 'devices')}
+                                >
+                                  查看处理
+                                </button>
                                 <button
                                   type="button"
                                   className="btn btn-sm btn-ghost"
-                                  style={{ color: 'var(--accent)' }}
-                                  disabled={busy || !activeConnected}
-                                  title={
-                                    activeConnected
-                                      ? cell?.present
-                                        ? `将本地资料更新到 ${shortDeviceName(activeDevice.name)}`
-                                        : `将此员工添加到 ${shortDeviceName(activeDevice.name)}`
-                                      : '请先连接该考勤机'
-                                  }
-                                  onClick={() => openMultiPushModal({ pins: [row.pin], preselectDeviceIds: [activeDevice.id] })}
+                                  title="在抽屉中编辑本地主库档案"
+                                  onClick={() => openInspector(row.pin, 'profile')}
                                 >
-                                  <ArrowUpFromLine size={13} />
+                                  <Pencil size={13} />
                                 </button>
-                              )}
-                              {cell?.present && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost"
-                                  style={{ color: 'var(--warn)' }}
-                                  disabled={busy || !activeConnected}
-                                  title={activeConnected ? `从 ${shortDeviceName(activeDevice.name)} 拉取到本地主库` : '请先连接该考勤机'}
-                                  onClick={() => openMultiPullModal({ pins: [row.pin], preselectDeviceIds: [activeDevice.id] })}
-                                >
-                                  <ArrowDownToLine size={13} />
-                                </button>
-                              )}
-                              {cell?.present && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost"
-                                  style={{ color: 'var(--danger)' }}
-                                  disabled={busy || !activeConnected}
-                                  title={activeConnected ? `从 ${shortDeviceName(activeDevice.name)} 移除` : '请先连接该考勤机'}
-                                  onClick={() => openMultiDeleteModal({ pins: [row.pin], preselectDeviceIds: [activeDevice.id] })}
-                                >
-                                  <Trash2 size={13} />
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
 
