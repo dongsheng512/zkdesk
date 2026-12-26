@@ -3,14 +3,40 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
+
+const (
+	wineVersionTimeout = 5 * time.Second
+	wineInitTimeout    = 120 * time.Second
+	wineserverTimeout  = 30 * time.Second
+	wineRegsvrTimeout  = 30 * time.Second
+)
+
+func setProcessGroupCancel(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		pid := cmd.Process.Pid
+		if pid > 0 {
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
+		return cmd.Process.Kill()
+	}
+}
 
 func initPlatformManager(m *Manager) {
 	m.winePrefix = filepath.Join(m.dataDir, "wine64")
@@ -96,7 +122,10 @@ func (m *Manager) WineVersion() string {
 	if m.wineBin == "" {
 		return ""
 	}
-	out, err := exec.Command(m.wineBin, "--version").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), wineVersionTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.wineBin, "--version")
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -124,12 +153,21 @@ func (m *Manager) ensurePrefixLocked() error {
 	wineboot := filepath.Join(wineDir, "wineboot")
 	wineserver := filepath.Join(wineDir, "wineserver")
 
-	initCmd := exec.Command(wineboot, "--init")
+	initCtx, initCancel := context.WithTimeout(context.Background(), wineInitTimeout)
+	defer initCancel()
+	initCmd := exec.CommandContext(initCtx, wineboot, "--init")
 	initCmd.Env = m.wineEnv()
+	setProcessGroupCancel(initCmd)
 	if out, err := initCmd.CombinedOutput(); err != nil {
+		if errors.Is(initCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("Wine 初始化超时（超过 %s）", wineInitTimeout)
+		}
 		return fmt.Errorf("Wine 初始化失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
-	waitCmd := exec.Command(wineserver, "-w")
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), wineserverTimeout)
+	defer waitCancel()
+	waitCmd := exec.CommandContext(waitCtx, wineserver, "-w")
 	waitCmd.Env = m.wineEnv()
 	_ = waitCmd.Run()
 
@@ -156,9 +194,15 @@ func (m *Manager) ensurePrefixLocked() error {
 		}
 	}
 
-	regCmd := exec.Command(m.wineBin, "regsvr32", "/s", `C:\windows\system32\zkemkeeper.dll`)
+	regCtx, regCancel := context.WithTimeout(context.Background(), wineRegsvrTimeout)
+	defer regCancel()
+	regCmd := exec.CommandContext(regCtx, m.wineBin, "regsvr32", "/s", `C:\windows\system32\zkemkeeper.dll`)
 	regCmd.Env = m.wineEnv()
+	setProcessGroupCancel(regCmd)
 	if out, err := regCmd.CombinedOutput(); err != nil {
+		if errors.Is(regCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("注册 64 位 zkemkeeper.dll 超时（超过 %s）", wineRegsvrTimeout)
+		}
 		return fmt.Errorf("注册 64 位 zkemkeeper.dll 失败: %v (%s)", err, strings.TrimSpace(string(out)))
 	}
 
@@ -170,8 +214,9 @@ func (m *Manager) buildWorkerCmdLocked() (*exec.Cmd, error) {
 		return nil, err
 	}
 	workerExe := filepath.Join(m.runtimeDir, "zk_worker.exe")
-	cmd := exec.Command(m.wineBin, workerExe)
+	cmd := exec.CommandContext(context.Background(), m.wineBin, workerExe)
 	cmd.Env = m.wineEnv()
 	cmd.Stderr = m.openWorkerLogLocked()
+	setProcessGroupCancel(cmd)
 	return cmd, nil
 }

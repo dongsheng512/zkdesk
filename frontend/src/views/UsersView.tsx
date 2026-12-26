@@ -125,6 +125,7 @@ export function UsersView({
 
   // Selection (cleared on perspective/filter change or global Esc)
   const [selectedPins, setSelectedPins] = useState<string[]>([]);
+  const selectedPinSet = useMemo(() => new Set(selectedPins), [selectedPins]);
 
   useEffect(() => {
     setSelectedPins([]);
@@ -329,49 +330,71 @@ export function UsersView({
     applySyncDevice(nextDevId);
   };
 
-  // ==================== Row Presence & Diff Summary ====================
-  const summarizeRowAcrossDevices = (row: MergedUserRow) => {
-    const presentDevices: Array<{ dev: DeviceConfig; status: string; detail: string }> = [];
-    const diffDevices: Array<{ dev: DeviceConfig; status: string; detail: string; present: boolean }> = [];
-    let scanned = 0;
+  // ==================== Precomputed Row Search Index & Device Summary ====================
+  const normalizedDeferredQuery = useMemo(
+    () => deferredQuery.trim().toLowerCase(),
+    [deferredQuery]
+  );
 
-    for (const d of enabledDevices) {
-      const cell = row.devices?.[d.id];
-      const st = cell?.syncStatus || 'no_snapshot';
-      if (st === 'no_snapshot') continue;
-      scanned++;
+  const rowMetaByPin = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        searchText: string;
+        summary: {
+          scanned: number;
+          presentDevices: Array<{ dev: DeviceConfig; status: string; detail: string }>;
+          diffDevices: Array<{ dev: DeviceConfig; status: string; detail: string; present: boolean }>;
+        };
+      }
+    >();
 
-      if (cell?.present) {
-        presentDevices.push({
-          dev: d,
-          status: st,
-          detail: (cell.diffDetails || []).join('、'),
-        });
+    for (const row of matrix.rows || []) {
+      const searchText = [
+        row.pin,
+        row.primaryName || '',
+        row.department || '',
+        row.card || '',
+        row.profileNote || '',
+      ]
+        .join('\0')
+        .toLowerCase();
+
+      const presentDevices: Array<{ dev: DeviceConfig; status: string; detail: string }> = [];
+      const diffDevices: Array<{ dev: DeviceConfig; status: string; detail: string; present: boolean }> = [];
+      let scanned = 0;
+
+      for (const d of enabledDevices) {
+        const cell = row.devices?.[d.id];
+        const st = cell?.syncStatus || 'no_snapshot';
+        if (st === 'no_snapshot') continue;
+        scanned++;
+
+        const detail = (cell?.diffDetails || []).join('、');
+        if (cell?.present) {
+          presentDevices.push({ dev: d, status: st, detail });
+        }
+        if (st === 'need_push' || st === 'need_pull' || st === 'both' || st === 'resigned_present') {
+          diffDevices.push({ dev: d, status: st, detail, present: !!cell?.present });
+        }
       }
-      if (st === 'need_push' || st === 'need_pull' || st === 'both' || st === 'resigned_present') {
-        diffDevices.push({
-          dev: d,
-          status: st,
-          detail: (cell?.diffDetails || []).join('、'),
-          present: !!cell?.present,
-        });
-      }
+
+      map.set(row.pin, {
+        searchText,
+        summary: { scanned, presentDevices, diffDevices },
+      });
     }
-    return { scanned, presentDevices, diffDevices };
-  };
+    return map;
+  }, [matrix.rows, enabledDevices]);
+
+  const emptyRowSummary = { scanned: 0, presentDevices: [], diffDevices: [] };
 
   // ==================== Filtering ====================
   const matchSearchAndDept = (r: MergedUserRow) => {
     if (filterDept && r.department !== filterDept) return false;
-    const q = deferredQuery.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      r.pin.toLowerCase().includes(q) ||
-      (r.primaryName || '').toLowerCase().includes(q) ||
-      (r.department || '').toLowerCase().includes(q) ||
-      (r.card || '').toLowerCase().includes(q) ||
-      (r.profileNote || '').toLowerCase().includes(q)
-    );
+    if (!normalizedDeferredQuery) return true;
+    const searchText = rowMetaByPin.get(r.pin)?.searchText;
+    return searchText ? searchText.includes(normalizedDeferredQuery) : false;
   };
 
   const showDeptColumn = (matrix.departments || []).length > 0;
@@ -413,7 +436,7 @@ export function UsersView({
       }
       return matchSearchAndDept(r);
     });
-  }, [localAllRows, localFilter, localDeviceFilter, enabledDevices, filterDept, deferredQuery]);
+  }, [localAllRows, localFilter, localDeviceFilter, enabledDevices, filterDept, normalizedDeferredQuery, rowMetaByPin]);
 
   // 2a. All-devices aggregated reconciliation rows (sync view, '' selected)
   const diffFilteredRows = useMemo(() => {
@@ -426,7 +449,7 @@ export function UsersView({
       if (diffFilter === 'resigned' && !r.hasResignedInDev) return false;
       return matchSearchAndDept(r);
     });
-  }, [matrix.rows, diffFilter, filterDept, deferredQuery]);
+  }, [matrix.rows, diffFilter, filterDept, normalizedDeferredQuery, rowMetaByPin]);
 
   // 2b. Single-device roster & side-by-side comparison rows (sync view, specific device selected)
   const activeDevAllRows = useMemo(() => {
@@ -451,7 +474,7 @@ export function UsersView({
       if (devFilter === 'resigned' && st !== 'resigned_present') return false;
       return matchSearchAndDept(r);
     });
-  }, [activeDevAllRows, activeDevice, devFilter, filterDept, deferredQuery]);
+  }, [activeDevAllRows, activeDevice, devFilter, filterDept, normalizedDeferredQuery, rowMetaByPin]);
 
   const inspectedRow = useMemo(
     () => (inspectedPin ? (matrix.rows || []).find((r) => r.pin === inspectedPin) || null : null),
@@ -516,7 +539,11 @@ export function UsersView({
 
   // ==================== Local Master Tools ====================
   const hideLocalToolsPopover = () => {
-    (localToolsPopoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null)?.hidePopover?.();
+    try {
+      (localToolsPopoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null)?.hidePopover?.();
+    } catch {
+      // ignore if popover is already closed or unsupported
+    }
   };
 
   const handleImportProfiles = async () => {
@@ -642,6 +669,11 @@ export function UsersView({
     const masterSet = new Set(localAllRows.map((r) => r.pin));
     const sourcePins = opts?.pins && opts.pins.length > 0 ? opts.pins : opts?.ignoreSelection ? [] : selectedPins;
     const explicitPins = sourcePins.filter((p) => masterSet.has(p));
+
+    if (sourcePins.length > 0 && explicitPins.length === 0) {
+      onNotify('error', '所选人员均未入本地主库，请先从考勤机拉取');
+      return;
+    }
 
     const scopeIds = opts?.scopeDeviceIds && opts.scopeDeviceIds.length > 0 ? opts.scopeDeviceIds : null;
     const allActivePins = localAllRows.filter((r) => r.workStatus !== 'resigned').map((r) => r.pin);
@@ -969,12 +1001,37 @@ export function UsersView({
 
   const toggleSelectAll = (rows: MergedUserRow[]) => {
     const visible = rows.map((r) => r.pin);
-    const allSelected = visible.length > 0 && visible.every((p) => selectedPins.includes(p));
+    const visibleSet = new Set(visible);
+    const allSelected = visible.length > 0 && visible.every((p) => selectedPinSet.has(p));
     if (allSelected) {
-      setSelectedPins((prev) => prev.filter((p) => !visible.includes(p)));
+      setSelectedPins((prev) => prev.filter((p) => !visibleSet.has(p)));
     } else {
-      setSelectedPins(Array.from(new Set([...selectedPins, ...visible])));
+      setSelectedPins((prev) => Array.from(new Set([...prev, ...visible])));
     }
+  };
+
+  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLTableRowElement>, action: () => void) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      action();
+    }
+  };
+
+  const hasSyncFilters =
+    Boolean(query.trim()) ||
+    Boolean(filterDept) ||
+    (activeDevice ? devFilter !== 'present' : diffFilter !== 'diff');
+
+  const resetSyncFilters = () => {
+    setQuery('');
+    setFilterDept('');
+    if (activeDevice) {
+      setDevFilter('present');
+    } else {
+      setDiffFilter('diff');
+    }
+    setSelectedPins([]);
   };
 
   const activeStats = activeDevice ? perDeviceStats[activeDevice.id] : null;
@@ -1200,6 +1257,17 @@ export function UsersView({
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
+                  {query && (
+                    <button
+                      type="button"
+                      className="search-clear-btn"
+                      aria-label="清空搜索"
+                      title="清空搜索"
+                      onClick={() => setQuery('')}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
                 </div>
 
                 <select
@@ -1299,7 +1367,7 @@ export function UsersView({
                           aria-label="全选当前列表"
                           checked={
                             localFilteredRows.length > 0 &&
-                            localFilteredRows.every((r) => selectedPins.includes(r.pin))
+                            localFilteredRows.every((r) => selectedPinSet.has(r.pin))
                           }
                           onChange={() => toggleSelectAll(localFilteredRows)}
                         />
@@ -1317,21 +1385,23 @@ export function UsersView({
                   </thead>
                   <tbody>
                     {localFilteredRows.map((row) => {
-                      const sum = summarizeRowAcrossDevices(row);
+                      const sum = rowMetaByPin.get(row.pin)?.summary || emptyRowSummary;
                       const visibleDevs = sum.presentDevices.slice(0, 3);
                       const moreCount = sum.presentDevices.length > 3 ? sum.presentDevices.length - 3 : 0;
                       const isInspected = inspectedPin === row.pin;
                       return (
                         <tr
                           key={row.pin}
+                          tabIndex={0}
                           className={`row-clickable ${isInspected ? 'row-inspected' : ''}`}
                           onClick={() => openInspector(row.pin, 'profile')}
+                          onKeyDown={(e) => handleRowKeyDown(e, () => openInspector(row.pin, 'profile'))}
                         >
                           <td onClick={(e) => e.stopPropagation()}>
                             <input
                               type="checkbox"
                               aria-label={`勾选工号 ${row.pin}`}
-                              checked={selectedPins.includes(row.pin)}
+                              checked={selectedPinSet.has(row.pin)}
                               onChange={() => toggleSelect(row.pin)}
                             />
                           </td>
@@ -1615,6 +1685,17 @@ export function UsersView({
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
+                  {query && (
+                    <button
+                      type="button"
+                      className="search-clear-btn"
+                      aria-label="清空搜索"
+                      title="清空搜索"
+                      onClick={() => setQuery('')}
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
                 </div>
 
                 {activeDevice && activeStats ? (
@@ -1664,6 +1745,17 @@ export function UsersView({
                   </select>
                 )}
 
+                {hasSyncFilters && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={resetSyncFilters}
+                    title="清空搜索词、部门并恢复默认视角筛选"
+                  >
+                    <X size={13} /> 重置筛选
+                  </button>
+                )}
+
                 <span style={{ marginLeft: 'auto', fontSize: 12, color: 'var(--text-muted)' }}>
                   显示{' '}
                   <strong style={{ color: 'var(--text-primary)' }}>
@@ -1709,6 +1801,11 @@ export function UsersView({
                     <div style={{ fontSize: 12.5 }}>
                       可切换上方筛选标签，或点击右上角「刷新本机」读取该考勤机的最新名单。
                     </div>
+                    {hasSyncFilters && (
+                      <button type="button" className="btn btn-sm" onClick={resetSyncFilters} style={{ marginTop: 4 }}>
+                        <X size={13} /> 重置筛选
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div
@@ -1726,7 +1823,7 @@ export function UsersView({
                               aria-label="全选当前列表"
                               checked={
                                 activeDevFilteredRows.length > 0 &&
-                                activeDevFilteredRows.every((r) => selectedPins.includes(r.pin))
+                                activeDevFilteredRows.every((r) => selectedPinSet.has(r.pin))
                               }
                               onChange={() => toggleSelectAll(activeDevFilteredRows)}
                             />
@@ -1763,14 +1860,16 @@ export function UsersView({
                           return (
                             <tr
                               key={row.pin}
+                              tabIndex={0}
                               className={`row-clickable ${isInspected ? 'row-inspected' : ''}`}
                               onClick={() => openInspector(row.pin, 'profile')}
+                              onKeyDown={(e) => handleRowKeyDown(e, () => openInspector(row.pin, 'profile'))}
                             >
                               <td onClick={(e) => e.stopPropagation()}>
                                 <input
                                   type="checkbox"
                                   aria-label={`勾选工号 ${row.pin}`}
-                                  checked={selectedPins.includes(row.pin)}
+                                  checked={selectedPinSet.has(row.pin)}
                                   onChange={() => toggleSelect(row.pin)}
                                 />
                               </td>
@@ -1938,7 +2037,7 @@ export function UsersView({
                       尚未启用任何考勤机
                     </div>
                     <div style={{ fontSize: 12.5 }}>
-                      请先前往「考勤机管理」添加并启用考勤机，再连接扫描进行人员比对。
+                      请先前往「设备总览」添加并启用考勤机，再连接扫描进行人员比对。
                     </div>
                   </div>
                 ) : (
@@ -1952,6 +2051,11 @@ export function UsersView({
                         ? `还有 ${enabledDevices.length - scannedDeviceCount} 台设备尚未扫描，连接后点击右上角「刷新已连接」即可比对。`
                         : '可在上方下拉框选择单台考勤机查看完整机上名单，或回到「本地人员库」新增员工。'}
                     </div>
+                    {hasSyncFilters && (
+                      <button type="button" className="btn btn-sm" onClick={resetSyncFilters} style={{ marginTop: 4 }}>
+                        <X size={13} /> 重置筛选
+                      </button>
+                    )}
                   </div>
                 )
               ) : (
@@ -1970,7 +2074,7 @@ export function UsersView({
                             aria-label="全选当前列表"
                             checked={
                               diffFilteredRows.length > 0 &&
-                              diffFilteredRows.every((r) => selectedPins.includes(r.pin))
+                              diffFilteredRows.every((r) => selectedPinSet.has(r.pin))
                             }
                             onChange={() => toggleSelectAll(diffFilteredRows)}
                           />
@@ -1983,19 +2087,21 @@ export function UsersView({
                     </thead>
                     <tbody>
                       {diffFilteredRows.map((row) => {
-                        const sum = summarizeRowAcrossDevices(row);
+                        const sum = rowMetaByPin.get(row.pin)?.summary || emptyRowSummary;
                         const isInspected = inspectedPin === row.pin;
                         return (
                           <tr
                             key={row.pin}
+                            tabIndex={0}
                             className={`row-clickable ${isInspected ? 'row-inspected' : ''}`}
                             onClick={() => openInspector(row.pin, 'devices')}
+                            onKeyDown={(e) => handleRowKeyDown(e, () => openInspector(row.pin, 'devices'))}
                           >
                             <td onClick={(e) => e.stopPropagation()}>
                               <input
                                 type="checkbox"
                                 aria-label={`勾选工号 ${row.pin}`}
-                                checked={selectedPins.includes(row.pin)}
+                                checked={selectedPinSet.has(row.pin)}
                                 onChange={() => toggleSelect(row.pin)}
                               />
                             </td>

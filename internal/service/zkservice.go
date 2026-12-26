@@ -23,6 +23,7 @@ type ZKService struct {
 	worker    *worker.Manager
 	connMu    sync.RWMutex
 	connected map[string]bool
+	resetSeq  uint64
 }
 
 func NewZKService(st *store.Store, wm *worker.Manager) *ZKService {
@@ -38,18 +39,62 @@ func NewZKService(st *store.Store, wm *worker.Manager) *ZKService {
 }
 
 func (s *ZKService) handleWorkerReset() {
+	// Keep connMu held across in-memory clear and persisted status reset so a
+	// concurrent connectOne/Disconnect cannot be overwritten by a stale disk reset.
 	s.connMu.Lock()
+	s.resetSeq++
 	hadConnected := len(s.connected) > 0
 	s.connected = map[string]bool{}
+	statuses, _ := s.store.ResetAllConnectedStatuses()
 	s.connMu.Unlock()
 
-	statuses, _ := s.store.ResetAllConnectedStatuses()
 	if s.app != nil && hadConnected {
 		s.app.Event.Emit("zk:connections-reset", map[string]any{
 			"reason":   "worker_reset",
 			"statuses": statuses,
 		})
 	}
+}
+
+func (s *ZKService) currentResetSeq() uint64 {
+	s.connMu.RLock()
+	seq := s.resetSeq
+	s.connMu.RUnlock()
+	return seq
+}
+
+// isConnectionLossError distinguishes transport/timeout/worker crashes from
+// ordinary SDK business errors so a single failed RPC does not falsely mark a
+// live terminal as offline.
+func isConnectionLossError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	msg := err.Error()
+	for _, marker := range []string{
+		"连接已断开",
+		"连接设备",
+		"Worker 连接已断开",
+		"发送指令到 Worker 失败",
+		"操作超时或已取消",
+		"操作无响应超时",
+		"未找到 Wine",
+		"未找到内置 runtime",
+		"未检测到已注册的 64 位 zkemkeeper.dll",
+		"broken pipe",
+		"EOF",
+		"connection reset",
+		"connection refused",
+		"i/o timeout",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *ZKService) AttachApp(app *application.App) {
@@ -219,14 +264,13 @@ func (s *ZKService) SaveDevice(dev models.DeviceConfig) ([]models.DeviceConfig, 
 			}
 			s.connMu.Lock()
 			delete(s.connected, dev.ID)
-			s.connMu.Unlock()
-
 			cached := s.store.LoadStatuses()
 			if st, ok := cached[dev.ID]; ok {
 				st.Connected = false
 				st.Error = ""
 				_ = s.store.SaveStatus(st)
 			}
+			s.connMu.Unlock()
 		}
 	}
 	return list, nil
@@ -295,14 +339,13 @@ func (s *ZKService) DisconnectDevice(deviceID string) (models.DeviceStatus, erro
 
 	s.connMu.Lock()
 	delete(s.connected, dev.ID)
-	s.connMu.Unlock()
-
 	cached := s.store.LoadStatuses()
 	st := cached[dev.ID]
 	st.DeviceID = dev.ID
 	st.Connected = false
 	st.Error = ""
 	_ = s.store.SaveStatus(st)
+	s.connMu.Unlock()
 	return st, nil
 }
 
@@ -333,9 +376,8 @@ func (s *ZKService) DisconnectAllDevices() (map[string]models.DeviceStatus, erro
 
 	s.connMu.Lock()
 	s.connected = map[string]bool{}
-	s.connMu.Unlock()
-
 	m, _ := s.store.ResetAllConnectedStatuses()
+	s.connMu.Unlock()
 	return m, nil
 }
 
@@ -427,16 +469,16 @@ func (s *ZKService) connectOne(dev models.DeviceConfig) models.DeviceStatus {
 		DeviceID:  dev.ID,
 		CheckedAt: time.Now().Format("2006-01-02 15:04:05"),
 	}
-	if err := s.worker.Call(ctx, "connect_device", deviceParams(dev), &info); err != nil {
+	startSeq := s.currentResetSeq()
+	err := s.worker.Call(ctx, "connect_device", deviceParams(dev), &info)
+	s.connMu.Lock()
+	if err != nil {
 		st.Online = false
 		st.Connected = false
 		st.Error = err.Error()
-		s.connMu.Lock()
 		delete(s.connected, dev.ID)
-		s.connMu.Unlock()
 	} else {
 		st.Online = true
-		st.Connected = true
 		st.SN = info.SN
 		st.Firmware = info.Firmware
 		st.Platform = info.Platform
@@ -449,11 +491,15 @@ func (s *ZKService) connectOne(dev models.DeviceConfig) models.DeviceStatus {
 		st.FaceCount = info.FaceCount
 		st.LogCount = info.LogCount
 		st.LogMode = info.LogMode
-		s.connMu.Lock()
-		s.connected[dev.ID] = true
-		s.connMu.Unlock()
+		if s.resetSeq == startSeq {
+			st.Connected = true
+			s.connected[dev.ID] = true
+		} else {
+			st.Connected = false
+		}
 	}
 	_ = s.store.SaveStatus(st)
+	s.connMu.Unlock()
 	return st
 }
 
@@ -509,48 +555,57 @@ func (s *ZKService) syncTimeOne(dev models.DeviceConfig) models.DeviceStatus {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	now := time.Now()
-	params := deviceParams(dev)
-	params["year"] = now.Year()
-	params["month"] = int(now.Month())
-	params["day"] = now.Day()
-	params["hour"] = now.Hour()
-	params["minute"] = now.Minute()
-	params["second"] = now.Second()
-
 	cached := s.store.LoadStatuses()
 	st := cached[dev.ID]
 	st.DeviceID = dev.ID
-	st.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+	params := deviceParams(dev)
 
 	var resp struct {
 		OK         bool   `json:"ok"`
 		DeviceTime string `json:"device_time"`
 		Connected  bool   `json:"connected"`
 	}
-	if err := s.worker.Call(ctx, "sync_time", params, &resp); err != nil {
+	// Sample time immediately before dispatching the RPC to minimize queueing drift.
+	startSeq := s.currentResetSeq()
+	now := time.Now()
+	params["year"] = now.Year()
+	params["month"] = int(now.Month())
+	params["day"] = now.Day()
+	params["hour"] = now.Hour()
+	params["minute"] = now.Minute()
+	params["second"] = now.Second()
+	st.CheckedAt = now.Format("2006-01-02 15:04:05")
+
+	err := s.worker.Call(ctx, "sync_time", params, &resp)
+	s.connMu.Lock()
+	if err != nil {
 		st.Error = err.Error()
-		st.Connected = false
-		s.connMu.Lock()
-		delete(s.connected, dev.ID)
+		if isConnectionLossError(err) {
+			st.Connected = false
+			st.Online = false
+			delete(s.connected, dev.ID)
+		} else {
+			st.Connected = s.connected[dev.ID]
+		}
+		_ = s.store.SaveStatus(st)
 		s.connMu.Unlock()
 		s.recordAudit("sync_time", "同步时间", dev.Name, "校时失败", false, err.Error(), "")
 	} else {
 		st.Online = true
-		st.Connected = resp.Connected
 		st.Error = ""
 		st.DeviceTime = resp.DeviceTime
 		st.TimeDriftSec, st.HasTimeDrift = computeTimeDrift(resp.DeviceTime, time.Now())
-		s.connMu.Lock()
-		if resp.Connected {
+		if resp.Connected && s.resetSeq == startSeq {
+			st.Connected = true
 			s.connected[dev.ID] = true
 		} else {
+			st.Connected = false
 			delete(s.connected, dev.ID)
 		}
+		_ = s.store.SaveStatus(st)
 		s.connMu.Unlock()
 		s.recordAudit("sync_time", "同步时间", dev.Name, fmt.Sprintf("已校准为 %s", resp.DeviceTime), true, "", "")
 	}
-	_ = s.store.SaveStatus(st)
 	return st
 }
 
@@ -572,20 +627,26 @@ func (s *ZKService) probeOne(dev models.DeviceConfig) models.DeviceStatus {
 		LogMode     string `json:"log_mode"`
 		Connected   bool   `json:"connected"`
 	}
-	st := models.DeviceStatus{
-		DeviceID:  dev.ID,
-		CheckedAt: time.Now().Format("2006-01-02 15:04:05"),
-	}
-	if err := s.worker.Call(ctx, "device_info", deviceParams(dev), &info); err != nil {
-		st.Online = false
-		st.Connected = false
+	cached := s.store.LoadStatuses()
+	st := cached[dev.ID]
+	st.DeviceID = dev.ID
+	st.CheckedAt = time.Now().Format("2006-01-02 15:04:05")
+
+	startSeq := s.currentResetSeq()
+	err := s.worker.Call(ctx, "device_info", deviceParams(dev), &info)
+	s.connMu.Lock()
+	if err != nil {
 		st.Error = err.Error()
-		s.connMu.Lock()
-		delete(s.connected, dev.ID)
-		s.connMu.Unlock()
+		if isConnectionLossError(err) {
+			st.Online = false
+			st.Connected = false
+			delete(s.connected, dev.ID)
+		} else {
+			st.Connected = s.connected[dev.ID]
+		}
 	} else {
+		st.Error = ""
 		st.Online = true
-		st.Connected = info.Connected
 		st.SN = info.SN
 		st.Firmware = info.Firmware
 		st.Platform = info.Platform
@@ -598,14 +659,15 @@ func (s *ZKService) probeOne(dev models.DeviceConfig) models.DeviceStatus {
 		st.FaceCount = info.FaceCount
 		st.LogCount = info.LogCount
 		st.LogMode = info.LogMode
-		s.connMu.Lock()
-		if info.Connected {
+		if info.Connected && s.resetSeq == startSeq {
+			st.Connected = true
 			s.connected[dev.ID] = true
 		} else {
+			st.Connected = false
 			delete(s.connected, dev.ID)
 		}
-		s.connMu.Unlock()
 	}
 	_ = s.store.SaveStatus(st)
+	s.connMu.Unlock()
 	return st
 }

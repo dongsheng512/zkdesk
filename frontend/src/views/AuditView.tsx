@@ -1,10 +1,12 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, memo, useDeferredValue, useMemo, useState } from 'react';
 import {
   ClipboardList,
   FolderOpen,
   RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { OperationLog } from '../../bindings/zk_mac/internal/models';
@@ -24,11 +26,35 @@ function localDateKey(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
-export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
+export const AuditView = memo(function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [actionFilter, setActionFilter] = useState('');
   const [onlyFailed, setOnlyFailed] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+
+  const hasFilter = Boolean(query.trim() || actionFilter || onlyFailed);
+
+  const resetFilters = () => {
+    setQuery('');
+    setActionFilter('');
+    setOnlyFailed(false);
+  };
+
+  const indexedLogs = useMemo(
+    () =>
+      logs.map((item) => ({
+        item,
+        searchText: `${item.actionLabel} ${item.target} ${item.summary} ${item.detail || ''} ${item.timestamp}`.toLowerCase(),
+        backupPaths: item.backupPath
+          ? item.backupPath
+              .split(/\s*;\s*/)
+              .map((p) => p.trim())
+              .filter(Boolean)
+          : [],
+      })),
+    [logs]
+  );
 
   const actionOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -41,17 +67,14 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
   }, [logs]);
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return logs.filter((l) => {
-      if (actionFilter && l.action !== actionFilter) return false;
-      if (onlyFailed && l.success) return false;
-      if (q) {
-        const hay = `${l.actionLabel} ${l.target} ${l.summary} ${l.detail || ''} ${l.timestamp}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+    const q = deferredQuery.trim().toLowerCase();
+    return indexedLogs.filter(({ item, searchText }) => {
+      if (actionFilter && item.action !== actionFilter) return false;
+      if (onlyFailed && item.success) return false;
+      if (q && !searchText.includes(q)) return false;
       return true;
     });
-  }, [logs, query, actionFilter, onlyFailed]);
+  }, [indexedLogs, deferredQuery, actionFilter, onlyFailed]);
 
   const groupedLogs = useMemo(() => {
     const now = new Date();
@@ -60,20 +83,24 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
     yest.setDate(now.getDate() - 1);
     const yesterdayKey = localDateKey(yest);
 
-    const buckets: Array<{ key: string; label: string; items: OperationLog[] }> = [
+    const buckets: Array<{
+      key: string;
+      label: string;
+      items: Array<{ item: OperationLog; backupPaths: string[] }>;
+    }> = [
       { key: 'today', label: '今天', items: [] },
       { key: 'yesterday', label: '昨天', items: [] },
       { key: 'earlier', label: '更早', items: [] },
     ];
 
-    for (const item of filtered) {
-      const dateStr = (item.timestamp || '').slice(0, 10);
+    for (const entry of filtered) {
+      const dateStr = (entry.item.timestamp || '').slice(0, 10);
       if (dateStr === todayKey) {
-        buckets[0].items.push(item);
+        buckets[0].items.push(entry);
       } else if (dateStr === yesterdayKey) {
-        buckets[1].items.push(item);
+        buckets[1].items.push(entry);
       } else {
-        buckets[2].items.push(item);
+        buckets[2].items.push(entry);
       }
     }
     return buckets.filter((b) => b.items.length > 0);
@@ -155,7 +182,28 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+            {query && (
+              <button
+                type="button"
+                className="search-clear-btn"
+                aria-label="清空搜索"
+                title="清空搜索"
+                onClick={() => setQuery('')}
+              >
+                <X size={12} />
+              </button>
+            )}
           </div>
+          {hasFilter && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              title="清空所有筛选条件"
+              onClick={resetFilters}
+            >
+              <RotateCcw size={12} /> 重置筛选
+            </button>
+          )}
         </div>
       </div>
 
@@ -164,6 +212,11 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
           <div className="empty-state">
             <ClipboardList size={30} strokeWidth={1.5} />
             <div>{logs.length === 0 ? '暂无操作记录（所有写入、同步、校时、考勤拉取会自动记录于此）' : '无匹配的操作记录'}</div>
+            {hasFilter && (
+              <button type="button" className="btn btn-sm" onClick={resetFilters}>
+                <RotateCcw size={12} /> 重置筛选
+              </button>
+            )}
           </div>
         ) : (
           <div tabIndex={0} role="region" aria-label="历史操作审计日志" className="table-wrapper">
@@ -185,7 +238,7 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
                         {group.label} ({group.items.length})
                       </td>
                     </tr>
-                    {group.items.map((item) => (
+                    {group.items.map(({ item, backupPaths }) => (
                       <tr key={item.id} className={item.success ? '' : 'row-failed'}>
                         <td className="mono">{item.timestamp}</td>
                         <td>
@@ -205,29 +258,22 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
                               {item.detail}
                             </div>
                           )}
-                          {item.backupPath && (() => {
-                            const backupPaths = item.backupPath
-                              .split(/\s*;\s*/)
-                              .map((p) => p.trim())
-                              .filter(Boolean);
-                            if (backupPaths.length === 0) return null;
-                            return (
-                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                                {backupPaths.map((p) => (
-                                  <button
-                                    key={p}
-                                    type="button"
-                                    className="audit-backup-btn mono"
-                                    title={`在文件管理器中定位：${p}`}
-                                    onClick={() => handleRevealBackup(p)}
-                                  >
-                                    <FolderOpen size={11} />
-                                    备份：{p.split(/[/\\]/).pop()}
-                                  </button>
-                                ))}
-                              </div>
-                            );
-                          })()}
+                          {backupPaths.length > 0 && (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                              {backupPaths.map((p) => (
+                                <button
+                                  key={p}
+                                  type="button"
+                                  className="audit-backup-btn mono"
+                                  title={`在文件管理器中定位：${p}`}
+                                  onClick={() => handleRevealBackup(p)}
+                                >
+                                  <FolderOpen size={11} />
+                                  备份：{p.split(/[/\\]/).pop()}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </td>
                         <td>
                           {item.success ? (
@@ -273,4 +319,4 @@ export function AuditView({ logs, onReload, onNotify }: AuditViewProps) {
       </ModalDialog>
     </>
   );
-}
+});

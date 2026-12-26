@@ -306,6 +306,25 @@ func (s *ZKService) buildMatrix(devs []models.DeviceConfig, snaps map[string]mod
 			}
 		}
 
+		// Precompute master fingerprint SHA-256 digests once per employee instead of
+		// recomputing on every (employee x device) comparison.
+		var masterFPDigests map[int]models.FingerprintDigest
+		if row.InMaster && row.WorkStatus != "resigned" {
+			if mFPs := masterUsers[row.PIN].Fingerprints; len(mFPs) > 0 {
+				masterFPDigests = make(map[int]models.FingerprintDigest, len(mFPs))
+				for _, fp := range mFPs {
+					if fp.Template == "" {
+						continue
+					}
+					masterFPDigests[fp.FingerID] = models.FingerprintDigest{
+						FingerID: fp.FingerID,
+						Flag:     fp.Flag,
+						Digest:   fingerprintDigest(fp.Template),
+					}
+				}
+			}
+		}
+
 		for _, d := range devs {
 			cell, exists := row.Devices[d.ID]
 			if exists && cell.Present {
@@ -382,7 +401,7 @@ func (s *ZKService) buildMatrix(devs []models.DeviceConfig, snaps map[string]mod
 				pullDiffs = append(pullDiffs, "机器有新人脸")
 				addReason("机器有新人脸")
 			}
-			if needPushFP, needPullFP, pushFPMsg, pullFPMsg := compareFingerprints(masterUsers[row.PIN].Fingerprints, cell.FPDigests, row.MasterFPCount, cell.FPCount); needPushFP || needPullFP {
+			if needPushFP, needPullFP, pushFPMsg, pullFPMsg := compareFingerprintsPrecomputed(masterFPDigests, cell.FPDigests, row.MasterFPCount, cell.FPCount); needPushFP || needPullFP {
 				if needPushFP {
 					pushDiffs = append(pushDiffs, pushFPMsg)
 					addReason("指纹待下发")
@@ -554,6 +573,136 @@ func (s *ZKService) DeleteMasterUser(pin string) (models.UserMatrixResponse, err
 	return s.GetUserMatrix()
 }
 
+type pullBundleItem struct {
+	PIN          string `json:"pin"`
+	Name         string `json:"name"`
+	Password     string `json:"password"`
+	Privilege    int    `json:"privilege"`
+	Enabled      bool   `json:"enabled"`
+	Card         string `json:"card"`
+	FaceBase64   string `json:"face_base64"`
+	Fingerprints []struct {
+		FingerID int    `json:"finger_id"`
+		Flag     int    `json:"flag"`
+		Template string `json:"template"`
+	} `json:"fingerprints"`
+}
+
+type pulledDeviceBundle struct {
+	devID   string
+	bundles []pullBundleItem
+}
+
+type pullMergeStats struct {
+	created       int
+	updated       int
+	fpsAbsorbed   int
+	facesAbsorbed int
+}
+
+// mergePulledBundlesIntoMaster merges device-pulled records into the latest loaded
+// masterUsers map without overwriting unrelated local edits made during the pull.
+func (s *ZKService) mergePulledBundlesIntoMaster(
+	latestUsers map[string]models.MasterUser,
+	profiles map[string]models.UserProfile,
+	pulled []pulledDeviceBundle,
+	req models.PullDevicesToMasterRequest,
+	now string,
+) pullMergeStats {
+	var stats pullMergeStats
+	for _, devBatch := range pulled {
+		for _, b := range devBatch.bundles {
+			if b.PIN == "" {
+				continue
+			}
+			cur, existed := latestUsers[b.PIN]
+			if !existed {
+				prof := profiles[b.PIN]
+				status := prof.WorkStatus
+				if status == "" {
+					status = "active"
+				}
+				cur = models.MasterUser{
+					PIN:        b.PIN,
+					Name:       b.Name,
+					Department: prof.Department,
+					WorkStatus: status,
+					Privilege:  b.Privilege,
+					Enabled:    b.Enabled,
+					Card:       b.Card,
+					Password:   b.Password,
+					Note:       prof.Note,
+					UpdatedAt:  now,
+				}
+				stats.created++
+			} else {
+				if req.IncludeInfo {
+					if req.OverwriteExistingInfo || cur.Name == "" {
+						if b.Name != "" {
+							cur.Name = b.Name
+						}
+					}
+					if req.OverwriteExistingInfo {
+						cur.Privilege = b.Privilege
+						cur.Enabled = b.Enabled
+					}
+					if (req.OverwriteExistingInfo || cur.Card == "") && b.Card != "" {
+						cur.Card = b.Card
+					}
+					if (req.OverwriteExistingInfo || cur.Password == "") && b.Password != "" {
+						cur.Password = b.Password
+					}
+				}
+				cur.UpdatedAt = now
+				stats.updated++
+			}
+
+			if req.IncludeFP && len(b.Fingerprints) > 0 {
+				fpByID := make(map[int]models.FingerprintTemplate, len(cur.Fingerprints)+len(b.Fingerprints))
+				for _, fp := range cur.Fingerprints {
+					fpByID[fp.FingerID] = fp
+				}
+				for _, fp := range b.Fingerprints {
+					if fp.Template == "" {
+						continue
+					}
+					if _, has := fpByID[fp.FingerID]; !has || req.OverwriteExistingInfo {
+						if !has {
+							stats.fpsAbsorbed++
+						}
+						fpByID[fp.FingerID] = models.FingerprintTemplate{
+							FingerID: fp.FingerID,
+							Flag:     fp.Flag,
+							Template: fp.Template,
+						}
+					}
+				}
+				mergedFPs := make([]models.FingerprintTemplate, 0, len(fpByID))
+				for _, fp := range fpByID {
+					mergedFPs = append(mergedFPs, fp)
+				}
+				sort.Slice(mergedFPs, func(i, j int) bool { return mergedFPs[i].FingerID < mergedFPs[j].FingerID })
+				cur.Fingerprints = mergedFPs
+			}
+
+			if req.IncludeFace && b.FaceBase64 != "" {
+				if raw, err := base64.StdEncoding.DecodeString(b.FaceBase64); err == nil && len(raw) > 0 {
+					_, _ = s.store.SaveFaceJPEG(devBatch.devID, b.PIN, raw)
+					existingPath, srcDev, _ := s.store.FindLocalFace(b.PIN)
+					if existingPath == "" || srcDev != "master" || req.OverwriteExistingInfo {
+						if _, err := s.store.SaveFaceJPEG("master", b.PIN, raw); err == nil {
+							stats.facesAbsorbed++
+						}
+					}
+				}
+			}
+
+			latestUsers[b.PIN] = cur
+		}
+	}
+	return stats
+}
+
 // PullDevicesToMaster reads users/fingerprints/faces from selected devices (strictly READ-ONLY on hardware)
 // and merges them into the durable local master DB.
 func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (models.PullToMasterResponse, error) {
@@ -567,12 +716,11 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 		return models.PullToMasterResponse{}, err
 	}
 
-	masterUsers, _ := s.store.LoadMasterUsers()
-	profiles := s.store.LoadProfiles()
+	initialUsers, _ := s.store.LoadMasterUsers()
 	backupPath := ""
-	if len(masterUsers) > 0 {
+	if len(initialUsers) > 0 {
 		var bakErr error
-		backupPath, bakErr = s.store.WriteBackup("pre_pull_to_master", masterUsers)
+		backupPath, bakErr = s.store.WriteBackup("pre_pull_to_master", initialUsers)
 		if bakErr != nil {
 			return models.PullToMasterResponse{}, fmt.Errorf("吸纳前自动备份失败，已中止操作: %w", bakErr)
 		}
@@ -583,6 +731,7 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 		BackupPath: backupPath,
 	}
 	processedSet := map[string]bool{}
+	var pulledAll []pulledDeviceBundle
 	now := time.Now().Format("2006-01-02 15:04:05")
 
 	for devIdx, devID := range req.DeviceIDs {
@@ -620,20 +769,6 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 			continue
 		}
 
-		type pullBundleItem struct {
-			PIN          string `json:"pin"`
-			Name         string `json:"name"`
-			Password     string `json:"password"`
-			Privilege    int    `json:"privilege"`
-			Enabled      bool   `json:"enabled"`
-			Card         string `json:"card"`
-			FaceBase64   string `json:"face_base64"`
-			Fingerprints []struct {
-				FingerID int    `json:"finger_id"`
-				Flag     int    `json:"flag"`
-				Template string `json:"template"`
-			} `json:"fingerprints"`
-		}
 		var devBundles []pullBundleItem
 		devFailed := false
 		pinChunks := chunkStrings(targetPINs, readBundleChunkSize)
@@ -663,95 +798,25 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 		}
 
 		for _, b := range devBundles {
-			if b.PIN == "" {
-				continue
+			if b.PIN != "" {
+				processedSet[b.PIN] = true
 			}
-			processedSet[b.PIN] = true
-			cur, existed := masterUsers[b.PIN]
-			if !existed {
-				prof := profiles[b.PIN]
-				status := prof.WorkStatus
-				if status == "" {
-					status = "active"
-				}
-				cur = models.MasterUser{
-					PIN:        b.PIN,
-					Name:       b.Name,
-					Department: prof.Department,
-					WorkStatus: status,
-					Privilege:  b.Privilege,
-					Enabled:    b.Enabled,
-					Card:       b.Card,
-					Password:   b.Password,
-					Note:       prof.Note,
-					UpdatedAt:  now,
-				}
-				resp.Created++
-			} else {
-				if req.IncludeInfo {
-					if req.OverwriteExistingInfo || cur.Name == "" {
-						if b.Name != "" {
-							cur.Name = b.Name
-						}
-					}
-					if req.OverwriteExistingInfo {
-						cur.Privilege = b.Privilege
-						cur.Enabled = b.Enabled
-					}
-					if (req.OverwriteExistingInfo || cur.Card == "") && b.Card != "" {
-						cur.Card = b.Card
-					}
-					if (req.OverwriteExistingInfo || cur.Password == "") && b.Password != "" {
-						cur.Password = b.Password
-					}
-				}
-				cur.UpdatedAt = now
-				resp.Updated++
-			}
-
-			if req.IncludeFP && len(b.Fingerprints) > 0 {
-				fpByID := make(map[int]models.FingerprintTemplate, len(cur.Fingerprints)+len(b.Fingerprints))
-				for _, fp := range cur.Fingerprints {
-					fpByID[fp.FingerID] = fp
-				}
-				for _, fp := range b.Fingerprints {
-					if fp.Template == "" {
-						continue
-					}
-					if _, has := fpByID[fp.FingerID]; !has || req.OverwriteExistingInfo {
-						if !has {
-							resp.FPsAbsorbed++
-						}
-						fpByID[fp.FingerID] = models.FingerprintTemplate{
-							FingerID: fp.FingerID,
-							Flag:     fp.Flag,
-							Template: fp.Template,
-						}
-					}
-				}
-				mergedFPs := make([]models.FingerprintTemplate, 0, len(fpByID))
-				for _, fp := range fpByID {
-					mergedFPs = append(mergedFPs, fp)
-				}
-				sort.Slice(mergedFPs, func(i, j int) bool { return mergedFPs[i].FingerID < mergedFPs[j].FingerID })
-				cur.Fingerprints = mergedFPs
-			}
-
-			if req.IncludeFace && b.FaceBase64 != "" {
-				if raw, err := base64.StdEncoding.DecodeString(b.FaceBase64); err == nil && len(raw) > 0 {
-					_, _ = s.store.SaveFaceJPEG(dev.ID, b.PIN, raw)
-					existingPath, srcDev, _ := s.store.FindLocalFace(b.PIN)
-					if existingPath == "" || srcDev != "master" || req.OverwriteExistingInfo {
-						if _, err := s.store.SaveFaceJPEG("master", b.PIN, raw); err == nil {
-							resp.FacesAbsorbed++
-						}
-					}
-				}
-			}
-
-			masterUsers[b.PIN] = cur
 		}
+		pulledAll = append(pulledAll, pulledDeviceBundle{
+			devID:   dev.ID,
+			bundles: devBundles,
+		})
 	}
+
+	// Re-read the latest masterUsers right before persisting to avoid lost updates
+	// if the user edited/added/deleted local employees while device RPCs were running.
+	latestUsers, _ := s.store.LoadMasterUsers()
+	profiles := s.store.LoadProfiles()
+	stats := s.mergePulledBundlesIntoMaster(latestUsers, profiles, pulledAll, req, now)
+	resp.Created = stats.created
+	resp.Updated = stats.updated
+	resp.FPsAbsorbed = stats.fpsAbsorbed
+	resp.FacesAbsorbed = stats.facesAbsorbed
 
 	if len(req.PINs) > 0 {
 		seenMissing := map[string]bool{}
@@ -767,7 +832,7 @@ func (s *ZKService) PullDevicesToMaster(req models.PullDevicesToMasterRequest) (
 	}
 
 	resp.TotalProcessed = len(processedSet)
-	if err := s.store.SaveMasterUsersMap(masterUsers); err != nil {
+	if err := s.store.SaveMasterUsersMap(latestUsers); err != nil {
 		return resp, fmt.Errorf("保存本地人员主库失败: %w", err)
 	}
 
@@ -799,6 +864,24 @@ func fingerprintDigest(tpl string) string {
 
 func compareFingerprints(masterFPs []models.FingerprintTemplate, cellFPs []models.FingerprintDigest, masterCount, cellCount int) (needPush bool, needPull bool, pushMsg string, pullMsg string) {
 	if len(cellFPs) == 0 {
+		return compareFingerprintsPrecomputed(nil, cellFPs, masterCount, cellCount)
+	}
+	masterBySlot := make(map[int]models.FingerprintDigest, len(masterFPs))
+	for _, fp := range masterFPs {
+		if fp.Template == "" {
+			continue
+		}
+		masterBySlot[fp.FingerID] = models.FingerprintDigest{
+			FingerID: fp.FingerID,
+			Flag:     fp.Flag,
+			Digest:   fingerprintDigest(fp.Template),
+		}
+	}
+	return compareFingerprintsPrecomputed(masterBySlot, cellFPs, masterCount, cellCount)
+}
+
+func compareFingerprintsPrecomputed(masterBySlot map[int]models.FingerprintDigest, cellFPs []models.FingerprintDigest, masterCount, cellCount int) (needPush bool, needPull bool, pushMsg string, pullMsg string) {
+	if len(cellFPs) == 0 {
 		if masterCount > cellCount {
 			return true, false, fmt.Sprintf("待下发指纹(%d→%d)", masterCount, cellCount), ""
 		}
@@ -806,13 +889,6 @@ func compareFingerprints(masterFPs []models.FingerprintTemplate, cellFPs []model
 			return false, true, "", fmt.Sprintf("机器有新指纹(%d>%d)", cellCount, masterCount)
 		}
 		return false, false, "", ""
-	}
-	masterBySlot := make(map[int]models.FingerprintTemplate, len(masterFPs))
-	for _, fp := range masterFPs {
-		if fp.Template == "" {
-			continue
-		}
-		masterBySlot[fp.FingerID] = fp
 	}
 	cellBySlot := make(map[int]models.FingerprintDigest, len(cellFPs))
 	for _, fp := range cellFPs {
@@ -827,7 +903,7 @@ func compareFingerprints(masterFPs []models.FingerprintTemplate, cellFPs []model
 			missingOnDev++
 			continue
 		}
-		if cFP.Digest != fingerprintDigest(mFP.Template) || cFP.Flag != mFP.Flag {
+		if cFP.Digest != mFP.Digest || cFP.Flag != mFP.Flag {
 			changedSlot++
 		}
 	}

@@ -46,7 +46,18 @@ func DecodeLH5(data []byte) ([]byte, error) {
 	}
 	d.fillBuf(16)
 
-	out := make([]byte, 0, origSize)
+	initCap := 64 * 1024
+	if len(data) > initCap/4 {
+		if len(data) >= origSize/4 {
+			initCap = origSize
+		} else {
+			initCap = len(data) * 4
+		}
+	}
+	if initCap > origSize {
+		initCap = origSize
+	}
+	out := make([]byte, 0, initCap)
 	var ring [lh5DicSiz]byte
 	decodeJ := 0
 	decodeI := 0
@@ -229,6 +240,9 @@ func (d *lh5Decoder) readPTLen(nn, nbit, iSpecial int) error {
 	n := d.getBits(nbit)
 	if n == 0 {
 		c := uint16(d.getBits(nbit))
+		if int(c) >= nn {
+			return fmt.Errorf("ABT 码流损坏：PT 单符号索引越界 (%d >= %d)", c, nn)
+		}
 		for i := 0; i < nn; i++ {
 			d.ptLen[i] = 0
 		}
@@ -280,6 +294,9 @@ func (d *lh5Decoder) readCLen() error {
 	n := d.getBits(lh5CBit)
 	if n == 0 {
 		c := uint16(d.getBits(lh5CBit))
+		if int(c) >= lh5NC {
+			return fmt.Errorf("ABT 码流损坏：C 单符号索引越界 (%d >= %d)", c, lh5NC)
+		}
 		for i := 0; i < lh5NC; i++ {
 			d.cLen[i] = 0
 		}

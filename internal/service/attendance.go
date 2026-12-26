@@ -59,9 +59,22 @@ func inOutLabel(code int) string {
 }
 
 func (s *ZKService) enrichDepartments(records []models.AttendanceRecord) []models.AttendanceRecord {
+	return s.enrichDepartmentsSkip(records, nil)
+}
+
+func (s *ZKService) enrichDepartmentsSkip(records []models.AttendanceRecord, skip map[string]bool) []models.AttendanceRecord {
+	if len(records) == 0 {
+		return records
+	}
 	masterUsers, _ := s.store.LoadMasterUsers()
 	profiles := s.store.LoadProfiles()
 	for i := range records {
+		if len(skip) > 0 {
+			key := records[i].DeviceID + "|" + records[i].PIN + "|" + records[i].Timestamp
+			if skip[key] {
+				continue
+			}
+		}
 		records[i].Name = store.RepairZKName(records[i].Name)
 		if mu, ok := masterUsers[records[i].PIN]; ok {
 			if mu.Department != "" {
@@ -391,12 +404,14 @@ func (s *ZKService) PullAttendanceLogs(req models.PullLogsRequest) (models.PullL
 		return models.PullLogsResponse{}, fmt.Errorf("写入本地考勤累计库失败: %w", err)
 	}
 
-	// Return full archived view for the requested range & devices so newly pulled + earlier cached records stay consistent
+	// Return full archived view for the requested range & devices so newly pulled + earlier cached records stay consistent.
+	// Records in `merged` were already enriched before MergeAttendanceArchive, so only enrich earlier archived rows.
 	rangeRecords, _, _ := s.store.QueryAttendanceArchive(req.StartDate, req.EndDate, req.DeviceIDs)
 	if len(rangeRecords) < len(merged) {
 		rangeRecords = merged
+	} else if len(rangeRecords) > len(seen) {
+		rangeRecords = s.enrichDepartmentsSkip(rangeRecords, seen)
 	}
-	rangeRecords = s.enrichDepartments(rangeRecords)
 
 	out := models.PullLogsResponse{
 		Records:      rangeRecords,
@@ -407,7 +422,10 @@ func (s *ZKService) PullAttendanceLogs(req models.PullLogsRequest) (models.PullL
 		Summaries:    summaries,
 		PulledAt:     time.Now().Format("2006-01-02 15:04:05"),
 	}
-	_ = s.store.SaveLastLogs(out)
+	// DailySummary is recomputed on every GetLastLogs call; omit it from last_logs.json to shrink disk I/O.
+	toSave := out
+	toSave.DailySummary = nil
+	_ = s.store.SaveLastLogs(toSave)
 
 	s.recordAudit(
 		"pull_logs",
@@ -647,7 +665,10 @@ func (s *ZKService) ImportABTFile(path string) (models.PullLogsResponse, error) 
 		Summaries:    summaries,
 		PulledAt:     time.Now().Format("2006-01-02 15:04:05"),
 	}
-	_ = s.store.SaveLastLogs(out)
+	// DailySummary is recomputed on every GetLastLogs call; omit it from last_logs.json to shrink disk I/O.
+	toSave := out
+	toSave.DailySummary = nil
+	_ = s.store.SaveLastLogs(toSave)
 
 	s.recordAudit(
 		"import_abt",

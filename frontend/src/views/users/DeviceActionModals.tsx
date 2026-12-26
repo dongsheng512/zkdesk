@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -53,7 +53,7 @@ interface DeviceActionModalsProps {
   onConfirmClearBio: () => void;
 }
 
-export function DeviceActionModals({
+export const DeviceActionModals = memo(function DeviceActionModals({
   enabledDevices,
   statuses,
   connectedDeviceIds,
@@ -751,4 +751,4 @@ export function DeviceActionModals({
       </ModalDialog>
     </>
   );
-}
+});

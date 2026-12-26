@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Camera,
   ChevronDown,
@@ -18,7 +19,6 @@ import {
   Search,
   Trash2,
   Upload,
-  User,
   X,
 } from 'lucide-react';
 import {
@@ -31,7 +31,29 @@ import {
 import * as ZK from '../../bindings/zk_mac/internal/service/zkservice';
 import { DeviceSelectorList } from '../components/DeviceSelectorList';
 import { ModalDialog } from '../components/ModalDialog';
-import { loadLastDevices, saveLastDevices } from '../utils/deviceSelection';
+import { loadLastDevices, saveLastDevices, shortDeviceName } from '../utils/deviceSelection';
+
+function getFaceAvatarMonogram(name: string, pin: string): { text: string; tone: number } {
+  const trimmed = (name || '').trim();
+  let text = '';
+  if (trimmed) {
+    if (/[\u4e00-\u9fff]/.test(trimmed)) {
+      text = trimmed.length >= 2 ? trimmed.slice(-2) : trimmed;
+    } else {
+      text = trimmed.slice(0, 2).toUpperCase();
+    }
+  } else {
+    const cleanPin = (pin || '').trim();
+    text = `#${cleanPin.length > 2 ? cleanPin.slice(-2) : cleanPin || '?'}`;
+  }
+  const seed = pin || trimmed;
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  const tone = Math.abs(hash) % 6;
+  return { text, tone };
+}
 
 interface FacesViewProps {
   devices: DeviceConfig[];
@@ -69,6 +91,10 @@ export function FacesView({
   const lightboxTitleId = useId();
 
   const enabledDevices = useMemo(() => devices.filter((d) => d.enabled), [devices]);
+  const deviceNameById = useMemo(
+    () => new Map(devices.map((d) => [d.id, shortDeviceName(d.name)])),
+    [devices]
+  );
   const connectedDeviceIds = useMemo(
     () => enabledDevices.filter((d) => statuses[d.id]?.connected).map((d) => d.id),
     [enabledDevices, statuses]
@@ -80,7 +106,7 @@ export function FacesView({
     const missing = ids
       .map((id) => enabledDevices.find((d) => d.id === id))
       .filter((d): d is DeviceConfig => !!d && !statuses[d.id]?.connected)
-      .map((d) => d.name);
+      .map((d) => shortDeviceName(d.name));
     if (missing.length > 0) {
       onNotify('error', `考勤机「${missing.join('、')}」尚未连接，请先点击右上角设备胶囊连接后再操作`);
       return false;
@@ -88,17 +114,25 @@ export function FacesView({
     return true;
   };
 
-  const [downloadDev, setDownloadDev] = useState<string>(() => enabledDevices[0]?.id || '');
+  const userPickedDownloadDevRef = useRef(false);
+  const [downloadDev, setDownloadDev] = useState<string>(
+    () => connectedDeviceIds[0] || enabledDevices[0]?.id || ''
+  );
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<FaceStatusFilter>('all');
   const [showAllFaces, setShowAllFaces] = useState(false);
   const [revealedPins, setRevealedPins] = useState<Record<string, boolean>>({});
   const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
   const [loadingPins, setLoadingPins] = useState<Record<string, boolean>>({});
+  const [failedPins, setFailedPins] = useState<Record<string, boolean>>({});
   const [selectedPins, setSelectedPins] = useState<string[]>([]);
+  const selectedPinSet = useMemo(() => new Set(selectedPins), [selectedPins]);
   const [lightboxPin, setLightboxPin] = useState<string | null>(null);
   const [offlineHintDismissed, setOfflineHintDismissed] = useState(false);
   const inFlightPinsRef = useRef<Set<string>>(new Set());
+  const photoUrlsRef = useRef<Record<string, string>>({});
+  const failedPinsRef = useRef<Set<string>>(new Set());
+  const cacheEpochRef = useRef(0);
 
   useEffect(() => {
     if (connectedDeviceIds.length > 0) {
@@ -106,24 +140,149 @@ export function FacesView({
     }
   }, [connectedDeviceIds.length]);
 
-  const loadLocalPhoto = useCallback(async (pin: string) => {
+  const clearPhotoCache = useCallback(() => {
+    cacheEpochRef.current += 1;
+    inFlightPinsRef.current.clear();
+    photoUrlsRef.current = {};
+    failedPinsRef.current.clear();
+    setPhotoUrls({});
+    setFailedPins({});
+    setLoadingPins({});
+  }, []);
+
+  const loadLocalPhoto = useCallback(async (pin: string, opts?: { force?: boolean }) => {
     if (!pin || inFlightPinsRef.current.has(pin)) return;
+    if (!opts?.force && (photoUrlsRef.current[pin] || failedPinsRef.current.has(pin))) return;
+
+    const epoch = cacheEpochRef.current;
     inFlightPinsRef.current.add(pin);
-    setLoadingPins((prev) => ({ ...prev, [pin]: true }));
-    try {
-      const url = await ZK.GetLocalFaceDataURL(pin);
-      if (url) {
-        setPhotoUrls((prev) => ({ ...prev, [pin]: url }));
-      }
-    } catch {
-      // Ignore missing/unreadable local cache; user can re-download from device.
-    } finally {
-      inFlightPinsRef.current.delete(pin);
-      setLoadingPins((prev) => {
+    if (opts?.force && failedPinsRef.current.has(pin)) {
+      failedPinsRef.current.delete(pin);
+      setFailedPins((prev) => {
         if (!prev[pin]) return prev;
         const next = { ...prev };
         delete next[pin];
         return next;
+      });
+    }
+    setLoadingPins((prev) => (prev[pin] ? prev : { ...prev, [pin]: true }));
+
+    let loadedUrl = '';
+    try {
+      loadedUrl = (await ZK.GetLocalFaceDataURL(pin)) || '';
+    } catch {
+      loadedUrl = '';
+    } finally {
+      if (cacheEpochRef.current === epoch) {
+        inFlightPinsRef.current.delete(pin);
+      }
+    }
+
+    if (cacheEpochRef.current !== epoch) return;
+
+    if (loadedUrl) {
+      photoUrlsRef.current[pin] = loadedUrl;
+      failedPinsRef.current.delete(pin);
+      setPhotoUrls((prev) => ({ ...prev, [pin]: loadedUrl }));
+      setFailedPins((prev) => {
+        if (!prev[pin]) return prev;
+        const next = { ...prev };
+        delete next[pin];
+        return next;
+      });
+    } else {
+      failedPinsRef.current.add(pin);
+      setFailedPins((prev) => (prev[pin] ? prev : { ...prev, [pin]: true }));
+    }
+
+    setLoadingPins((prev) => {
+      if (!prev[pin]) return prev;
+      const next = { ...prev };
+      delete next[pin];
+      return next;
+    });
+  }, []);
+
+  const loadLocalPhotosBatch = useCallback(async (pins: string[], isCancelled?: () => boolean) => {
+    const BATCH_SIZE = 8;
+    const unique = Array.from(new Set(pins)).filter(
+      (pin) =>
+        pin &&
+        !inFlightPinsRef.current.has(pin) &&
+        !photoUrlsRef.current[pin] &&
+        !failedPinsRef.current.has(pin)
+    );
+    if (unique.length === 0) return;
+
+    const epoch = cacheEpochRef.current;
+
+    for (let i = 0; i < unique.length; i += BATCH_SIZE) {
+      if (isCancelled?.() || cacheEpochRef.current !== epoch) break;
+      const chunk = unique
+        .slice(i, i + BATCH_SIZE)
+        .filter(
+          (pin) =>
+            !inFlightPinsRef.current.has(pin) &&
+            !photoUrlsRef.current[pin] &&
+            !failedPinsRef.current.has(pin)
+        );
+      if (chunk.length === 0) continue;
+
+      for (const pin of chunk) inFlightPinsRef.current.add(pin);
+      setLoadingPins((prev) => {
+        const next = { ...prev };
+        for (const pin of chunk) next[pin] = true;
+        return next;
+      });
+
+      const results = await Promise.allSettled(
+        chunk.map(async (pin) => ({ pin, url: (await ZK.GetLocalFaceDataURL(pin)) || '' }))
+      );
+
+      if (cacheEpochRef.current !== epoch) break;
+
+      const loadedEntries: Array<[string, string]> = [];
+      const failedList: string[] = [];
+
+      results.forEach((res, idx) => {
+        const pin = chunk[idx];
+        inFlightPinsRef.current.delete(pin);
+        if (res.status === 'fulfilled' && res.value.url) {
+          photoUrlsRef.current[pin] = res.value.url;
+          failedPinsRef.current.delete(pin);
+          loadedEntries.push([pin, res.value.url]);
+        } else {
+          failedPinsRef.current.add(pin);
+          failedList.push(pin);
+        }
+      });
+
+      if (loadedEntries.length > 0) {
+        setPhotoUrls((prev) => {
+          const next = { ...prev };
+          for (const [pin, url] of loadedEntries) next[pin] = url;
+          return next;
+        });
+      }
+
+      if (failedList.length > 0) {
+        setFailedPins((prev) => {
+          const next = { ...prev };
+          for (const pin of failedList) next[pin] = true;
+          return next;
+        });
+      }
+
+      setLoadingPins((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const pin of chunk) {
+          if (next[pin]) {
+            delete next[pin];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
       });
     }
   }, []);
@@ -131,19 +290,22 @@ export function FacesView({
   const toggleRevealPin = (pin: string) => {
     const nextOpen = !revealedPins[pin];
     setRevealedPins((prev) => ({ ...prev, [pin]: nextOpen }));
-    if (nextOpen && !photoUrls[pin]) {
+    if (nextOpen && !photoUrlsRef.current[pin]) {
       void loadLocalPhoto(pin);
     }
   };
 
-  const openLightbox = (pin: string) => {
-    setLightboxPin(pin);
-    setRevealedPins((prev) => ({ ...prev, [pin]: true }));
-    const item = (gallery || []).find((x) => x.pin === pin);
-    if (item && (item.localPath || item.dataUrl) && !item.dataUrl && !photoUrls[pin]) {
-      void loadLocalPhoto(pin);
-    }
-  };
+  const openLightbox = useCallback(
+    (pin: string) => {
+      setLightboxPin(pin);
+      setRevealedPins((prev) => (prev[pin] ? prev : { ...prev, [pin]: true }));
+      const item = (gallery || []).find((x) => x.pin === pin);
+      if (item && item.localPath && !item.dataUrl && !photoUrlsRef.current[pin] && !failedPinsRef.current.has(pin)) {
+        void loadLocalPhoto(pin);
+      }
+    },
+    [gallery, loadLocalPhoto]
+  );
 
   const hasAnyRevealed = showAllFaces || Object.values(revealedPins).some(Boolean);
 
@@ -151,6 +313,24 @@ export function FacesView({
     if (showAllFaces) {
       setShowAllFaces(false);
       setRevealedPins({});
+      cacheEpochRef.current += 1;
+      inFlightPinsRef.current.clear();
+      setLoadingPins({});
+      const keepPin = lightboxPin;
+      const nextUrls: Record<string, string> = {};
+      if (keepPin && photoUrlsRef.current[keepPin]) {
+        nextUrls[keepPin] = photoUrlsRef.current[keepPin];
+      }
+      photoUrlsRef.current = nextUrls;
+      setPhotoUrls(nextUrls);
+      const nextFailed: Record<string, boolean> = {};
+      const nextFailedSet = new Set<string>();
+      if (keepPin && failedPinsRef.current.has(keepPin)) {
+        nextFailed[keepPin] = true;
+        nextFailedSet.add(keepPin);
+      }
+      failedPinsRef.current = nextFailedSet;
+      setFailedPins(nextFailed);
     } else {
       setShowAllFaces(true);
     }
@@ -183,6 +363,7 @@ export function FacesView({
   const [batchDir, setBatchDir] = useState('');
   const [batchCandidates, setBatchCandidates] = useState<BatchFaceCandidate[]>([]);
   const [batchSelectedFiles, setBatchSelectedFiles] = useState<string[]>([]);
+  const batchSelectedFileSet = useMemo(() => new Set(batchSelectedFiles), [batchSelectedFiles]);
   const [batchTargets, setBatchTargets] = useState<string[]>([]);
   const [batchResult, setBatchResult] = useState<BatchFaceUploadResponse | null>(null);
 
@@ -205,10 +386,18 @@ export function FacesView({
 
   useEffect(() => {
     const validIds = new Set(enabledDevices.map((d) => d.id));
-    setDownloadDev((prev) => (prev && validIds.has(prev) ? prev : enabledDevices[0]?.id || ''));
+    setDownloadDev((prev) => {
+      if (prev && validIds.has(prev)) {
+        if (!userPickedDownloadDevRef.current && !connectedSet.has(prev) && connectedDeviceIds.length > 0) {
+          return connectedDeviceIds[0];
+        }
+        return prev;
+      }
+      return connectedDeviceIds[0] || enabledDevices[0]?.id || '';
+    });
     setUploadTargets((prev) => prev.filter((id) => validIds.has(id)));
     setBatchTargets((prev) => prev.filter((id) => validIds.has(id)));
-  }, [enabledDevices]);
+  }, [enabledDevices, connectedDeviceIds, connectedSet]);
 
   const hideUploadMenu = () => {
     try {
@@ -239,7 +428,7 @@ export function FacesView({
   };
 
   const handleRunBatchUpload = async () => {
-    const picked = batchCandidates.filter((c) => batchSelectedFiles.includes(c.filePath));
+    const picked = batchCandidates.filter((c) => batchSelectedFileSet.has(c.filePath));
     const activeBatchTargets = batchTargets.filter((id) => connectedSet.has(id));
     if (picked.length === 0 || activeBatchTargets.length === 0) {
       onNotify('error', '请至少选择一张照片和一台已连接的目标设备');
@@ -316,7 +505,12 @@ export function FacesView({
 
   useEffect(() => {
     if (!lightboxItem) return;
-    if ((lightboxItem.localPath || lightboxItem.dataUrl) && !lightboxItem.dataUrl && !photoUrls[lightboxItem.pin]) {
+    if (
+      lightboxItem.localPath &&
+      !lightboxItem.dataUrl &&
+      !photoUrlsRef.current[lightboxItem.pin] &&
+      !failedPinsRef.current.has(lightboxItem.pin)
+    ) {
       void loadLocalPhoto(lightboxItem.pin);
     }
     const onKeyDown = (e: KeyboardEvent) => {
@@ -330,48 +524,48 @@ export function FacesView({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lightboxItem, lightboxIndex, filtered, photoUrls, loadLocalPhoto]);
+  }, [lightboxItem, lightboxIndex, filtered, openLightbox, loadLocalPhoto]);
 
   // Lazily load visible cached photos in small batches only when "show all" is enabled.
   useEffect(() => {
     if (!showAllFaces) return;
     let cancelled = false;
     const pending = filtered
-      .filter((item) => !!item.localPath && !item.dataUrl && !photoUrls[item.pin])
+      .filter(
+        (item) =>
+          !!item.localPath &&
+          !item.dataUrl &&
+          !photoUrlsRef.current[item.pin] &&
+          !failedPinsRef.current.has(item.pin)
+      )
       .map((item) => item.pin);
     if (pending.length === 0) return;
 
-    (async () => {
-      const BATCH_SIZE = 8;
-      for (let i = 0; i < pending.length && !cancelled; i += BATCH_SIZE) {
-        const chunk = pending.slice(i, i + BATCH_SIZE);
-        await Promise.all(chunk.map((pin) => loadLocalPhoto(pin)));
-      }
-    })();
+    void loadLocalPhotosBatch(pending, () => cancelled);
 
     return () => {
       cancelled = true;
     };
-  }, [showAllFaces, filtered, photoUrls, loadLocalPhoto]);
+  }, [showAllFaces, filtered, loadLocalPhotosBatch]);
 
   const handleRefreshGallery = async () => {
-    setPhotoUrls({});
+    clearPhotoCache();
     await onReloadGallery();
   };
 
   const handleBatchDownload = async () => {
-    const devId = downloadDev || enabledDevices[0]?.id;
+    const devId = downloadDev || connectedDeviceIds[0] || enabledDevices[0]?.id;
     if (!devId) return;
     if (!ensureConnectedOrNotify([devId])) return;
     setBusy(true);
     try {
       const resp = await ZK.DownloadAllFaces(devId, []);
-      setPhotoUrls({});
+      clearPhotoCache();
       await onReloadGallery();
       onAuditChanged();
       onNotify(
         'success',
-        `已从设备 ${devId} 下载 ${resp.downloaded} 张人脸照片到本地（失败 ${resp.failed} 张）`
+        `已从设备 ${deviceNameById.get(devId) || devId} 下载 ${resp.downloaded} 张人脸照片到本地（失败 ${resp.failed} 张）`
       );
     } catch (err: any) {
       onNotify('error', `批量下载失败：${err?.message || err}`);
@@ -381,14 +575,25 @@ export function FacesView({
   };
 
   const handleDownloadOne = async (item: FacePhotoItem) => {
-    const srcDev = item.devices?.[0] || enabledDevices[0]?.id;
+    const srcDev =
+      item.devices?.find((id) => connectedSet.has(id)) ||
+      item.devices?.[0] ||
+      enabledDevices[0]?.id;
     if (!srcDev) return;
     if (!ensureConnectedOrNotify([srcDev])) return;
     setBusy(true);
     try {
       const fetched = await ZK.FetchFacePhoto(srcDev, item.pin);
       if (fetched?.dataUrl) {
+        photoUrlsRef.current[item.pin] = fetched.dataUrl;
+        failedPinsRef.current.delete(item.pin);
         setPhotoUrls((prev) => ({ ...prev, [item.pin]: fetched.dataUrl }));
+        setFailedPins((prev) => {
+          if (!prev[item.pin]) return prev;
+          const next = { ...prev };
+          delete next[item.pin];
+          return next;
+        });
       }
       await onReloadGallery();
       setRevealedPins((prev) => ({ ...prev, [item.pin]: true }));
@@ -537,9 +742,19 @@ export function FacesView({
         onNotify('success', `工号 ${uploadPin.trim()} 人脸已上传并注册到 ${okCnt} 台考勤机`);
         setUploadOpen(false);
       }
+      const uploadedPin = uploadPin.trim();
+      delete photoUrlsRef.current[uploadedPin];
+      failedPinsRef.current.delete(uploadedPin);
       setPhotoUrls((prev) => {
+        if (!prev[uploadedPin]) return prev;
         const next = { ...prev };
-        delete next[uploadPin.trim()];
+        delete next[uploadedPin];
+        return next;
+      });
+      setFailedPins((prev) => {
+        if (!prev[uploadedPin]) return prev;
+        const next = { ...prev };
+        delete next[uploadedPin];
         return next;
       });
       onAuditChanged();
@@ -624,15 +839,31 @@ export function FacesView({
     setSelectedPins((prev) => (prev.includes(pin) ? prev.filter((p) => p !== pin) : [...prev, pin]));
   };
 
-  const selectedItems = useMemo(() => {
-    const set = new Set(selectedPins);
-    return filtered.filter((item) => set.has(item.pin));
-  }, [filtered, selectedPins]);
+  const selectedItems = useMemo(
+    () => filtered.filter((item) => selectedPinSet.has(item.pin)),
+    [filtered, selectedPinSet]
+  );
+
+  const allFilteredSelected = useMemo(
+    () => filtered.length > 0 && filtered.every((item) => selectedPinSet.has(item.pin)),
+    [filtered, selectedPinSet]
+  );
+
+  const handleSelectAllFiltered = () => {
+    setSelectedPins(filtered.map((item) => item.pin));
+  };
 
   const lightboxImgSrc = lightboxItem
     ? lightboxItem.dataUrl || photoUrls[lightboxItem.pin] || ''
     : '';
   const lightboxHasLocal = Boolean(lightboxItem && (lightboxItem.localPath || lightboxImgSrc));
+  const lightboxFailed = Boolean(lightboxItem && failedPins[lightboxItem.pin] && !lightboxImgSrc);
+  const lightboxCanDownload = Boolean(
+    lightboxItem &&
+      ((lightboxItem.devices?.find((id) => connectedSet.has(id))) ||
+        (connectedSet.has(enabledDevices[0]?.id || '')))
+  );
+  const downloadDevConnected = Boolean(downloadDev && connectedSet.has(downloadDev));
 
   return (
     <>
@@ -711,18 +942,22 @@ export function FacesView({
             className="select"
             aria-label="选择下载源考勤机"
             value={downloadDev}
-            onChange={(e) => setDownloadDev(e.target.value)}
+            onChange={(e) => {
+              userPickedDownloadDevRef.current = true;
+              setDownloadDev(e.target.value);
+            }}
           >
             {enabledDevices.map((d) => (
               <option key={d.id} value={d.id}>
-                从 {d.name} 下载
+                {connectedSet.has(d.id) ? '● ' : '○ '}从 {shortDeviceName(d.name)} 下载
               </option>
             ))}
           </select>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={busy}
+            disabled={busy || !downloadDevConnected}
+            title={!downloadDevConnected ? '请先连接所选下载源考勤机' : '从所选考勤机批量下载全部人脸到本地缓存'}
             onClick={handleBatchDownload}
           >
             <Download size={14} /> 批量下载该机全部人脸
@@ -731,7 +966,7 @@ export function FacesView({
             type="button"
             className="btn"
             onClick={handleToggleShowAll}
-            title={showAllFaces ? '隐藏全部人脸照片' : '一次性显示全部已缓存人脸照片'}
+            title={showAllFaces ? '隐藏全部人脸照片并释放多余缓存' : '一次性显示全部已缓存人脸照片'}
           >
             {showAllFaces ? <EyeOff size={14} /> : <Eye size={14} />}
             {showAllFaces ? '全部隐藏' : '全部显示'}
@@ -745,6 +980,28 @@ export function FacesView({
             >
               <EyeOff size={14} /> 收起已展开
             </button>
+          )}
+          {filtered.length > 0 && (
+            <>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={allFilteredSelected ? () => setSelectedPins([]) : handleSelectAllFiltered}
+                title={allFilteredSelected ? '清空当前列表选择' : `勾选当前列表全部 ${filtered.length} 张`}
+              >
+                {allFilteredSelected ? '取消全选' : `全选当前 (${filtered.length})`}
+              </button>
+              {selectedPins.length > 0 && !allFilteredSelected && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  onClick={() => setSelectedPins([])}
+                  title="清空已选照片"
+                >
+                  清空
+                </button>
+              )}
+            </>
           )}
           {connectedDeviceIds.length === 0 && !offlineHintDismissed && (
             <div className="info-alert-pill" role="status">
@@ -782,6 +1039,17 @@ export function FacesView({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          {query && (
+            <button
+              type="button"
+              className="search-clear-btn"
+              aria-label="清空搜索"
+              title="清空搜索"
+              onClick={() => setQuery('')}
+            >
+              <X size={12} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -801,7 +1069,13 @@ export function FacesView({
             const imgSrc = item.dataUrl || photoUrls[item.pin] || '';
             const hasLocalFace = Boolean(item.localPath || imgSrc);
             const isLoadingImg = !!loadingPins[item.pin];
-            const isSelected = selectedPins.includes(item.pin);
+            const isFailedImg = !!failedPins[item.pin] && !imgSrc;
+            const isSelected = selectedPinSet.has(item.pin);
+            const canDownload = Boolean(
+              item.devices?.find((id) => connectedSet.has(id)) ||
+                connectedSet.has(enabledDevices[0]?.id || '')
+            );
+            const offline = connectedDeviceIds.length === 0;
             return (
               <div key={item.pin} className={`card face-card ${isSelected ? 'selected' : ''}`}>
                 <label className="face-select-check" title="勾选用于批量操作">
@@ -832,7 +1106,12 @@ export function FacesView({
                               display: 'block',
                             }}
                           >
-                            <img src={imgSrc} alt={`${item.name || item.pin} 人脸照片`} />
+                            <img
+                              src={imgSrc}
+                              alt={`${item.name || item.pin} 人脸照片`}
+                              loading="lazy"
+                              decoding="async"
+                            />
                           </button>
                           <button
                             type="button"
@@ -855,6 +1134,29 @@ export function FacesView({
                             </button>
                           )}
                         </>
+                      ) : isFailedImg ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, color: 'var(--danger)', fontSize: 12, padding: '0 8px', textAlign: 'center' }}>
+                          <AlertTriangle size={16} />
+                          <span>加载失败</span>
+                          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', justifyContent: 'center' }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void loadLocalPhoto(item.pin, { force: true })}
+                            >
+                              <RefreshCw size={11} /> 重试
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busy || !canDownload}
+                              title={!canDownload ? '请先连接所在考勤机' : '从考勤机重新下载照片'}
+                              onClick={() => void handleDownloadOne(item)}
+                            >
+                              <Download size={11} /> 重新下载
+                            </button>
+                          </div>
+                        </div>
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, color: 'var(--text-muted)', fontSize: 12 }}>
                           <Loader2 size={16} className="spin" />
@@ -868,9 +1170,14 @@ export function FacesView({
                         onClick={() => toggleRevealPin(item.pin)}
                         title="点击展开查看照片（或右键/大图预览）"
                       >
-                        <div className="face-silhouette" aria-hidden="true">
-                          <User size={26} strokeWidth={1.6} />
-                        </div>
+                        {(() => {
+                          const avatar = getFaceAvatarMonogram(item.name || '', item.pin);
+                          return (
+                            <div className={`face-silhouette face-avatar-tone-${avatar.tone}`} aria-hidden="true">
+                              <span className="face-avatar-initials">{avatar.text}</span>
+                            </div>
+                          );
+                        })()}
                         <span style={{ fontSize: 11.5 }}>{item.name || `#${item.pin}`}</span>
                         <span className="face-placeholder-eye" aria-hidden="true">
                           <Eye size={18} />
@@ -882,7 +1189,8 @@ export function FacesView({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={busy}
+                      disabled={busy || !canDownload}
+                      title={!canDownload ? '请先点击右上角设备胶囊连接考勤机' : '从考勤机下载预览'}
                       onClick={() => handleDownloadOne(item)}
                     >
                       <Download size={12} /> 点击下载预览
@@ -899,8 +1207,8 @@ export function FacesView({
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                     {(item.devices || []).length > 0 ? (
                       (item.devices || []).map((id) => (
-                        <span key={id} className="status-device-tag">
-                          {id}
+                        <span key={id} className="status-device-tag" title={id}>
+                          {deviceNameById.get(id) || id}
                         </span>
                       ))
                     ) : (
@@ -912,8 +1220,8 @@ export function FacesView({
                       type="button"
                       className="btn btn-sm"
                       style={{ flex: 1 }}
-                      disabled={busy}
-                      title="手动选择目标考勤机同步人脸照片"
+                      disabled={busy || offline}
+                      title={offline ? '请先点击右上角设备胶囊连接考勤机' : '手动选择目标考勤机同步人脸照片'}
                       onClick={() => openSyncModal([item])}
                     >
                       <ArrowLeftRight size={11} /> 同步到设备
@@ -940,7 +1248,8 @@ export function FacesView({
                       type="button"
                       className="btn btn-sm btn-ghost"
                       style={{ color: 'var(--danger)' }}
-                      title="删除设备人脸"
+                      disabled={busy || offline}
+                      title={offline ? '请先点击右上角设备胶囊连接考勤机' : '删除设备人脸'}
                       onClick={() => openDeleteModal([item])}
                     >
                       <Trash2 size={12} />
@@ -1060,6 +1369,29 @@ export function FacesView({
               {lightboxHasLocal ? (
                 lightboxImgSrc ? (
                   <img src={lightboxImgSrc} alt={`${lightboxItem.name || lightboxItem.pin} 人脸高清图`} />
+                ) : lightboxFailed ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, color: 'var(--danger)' }}>
+                    <AlertTriangle size={24} />
+                    <span style={{ fontSize: 13 }}>本地缓存照片加载失败</span>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void loadLocalPhoto(lightboxItem.pin, { force: true })}
+                      >
+                        <RefreshCw size={13} /> 重试
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy || !lightboxCanDownload}
+                        title={!lightboxCanDownload ? '请先连接所在考勤机' : '从考勤机重新下载原图'}
+                        onClick={() => void handleDownloadOne(lightboxItem)}
+                      >
+                        <Download size={13} /> 重新下载
+                      </button>
+                    </div>
+                  </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8, color: 'var(--text-muted)' }}>
                     <Loader2 size={20} className="spin" />
@@ -1070,7 +1402,8 @@ export function FacesView({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={busy}
+                  disabled={busy || !lightboxCanDownload}
+                  title={!lightboxCanDownload ? '请先点击右上角设备胶囊连接考勤机' : '从设备下载原图'}
                   onClick={() => handleDownloadOne(lightboxItem)}
                 >
                   <Download size={14} /> 从设备下载原图
@@ -1095,8 +1428,8 @@ export function FacesView({
                 <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>已同步设备：</span>
                 {(lightboxItem.devices || []).length > 0 ? (
                   (lightboxItem.devices || []).map((id) => (
-                    <span key={id} className="status-device-tag">
-                      {id}
+                    <span key={id} className="status-device-tag" title={id}>
+                      {deviceNameById.get(id) || id}
                     </span>
                   ))
                 ) : (
@@ -1124,7 +1457,8 @@ export function FacesView({
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={busy}
+                  disabled={busy || connectedDeviceIds.length === 0}
+                  title={connectedDeviceIds.length === 0 ? '请先点击右上角设备胶囊连接考勤机' : '同步到指定考勤机'}
                   onClick={() => {
                     const item = lightboxItem;
                     setLightboxPin(null);
@@ -1402,7 +1736,19 @@ export function FacesView({
           disabled={busy}
         />
 
-        {batchCandidates.length > 0 && (
+        {batchCandidates.length === 0 ? (
+          <div className="empty-state" style={{ padding: '24px 16px' }}>
+            <FolderUp size={28} strokeWidth={1.5} />
+            <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+              未识别到符合命名规则的人脸照片
+            </div>
+            <div style={{ fontSize: 12 }}>
+              请确认文件夹内包含以数字工号开头的 JPG/PNG 文件，例如{' '}
+              <code className="inline-code">103.jpg</code> 或{' '}
+              <code className="inline-code">103_姓名.png</code>。
+            </div>
+          </div>
+        ) : (
           <div
             tabIndex={0}
             role="region"
@@ -1440,7 +1786,7 @@ export function FacesView({
                     <td>
                       <input
                         type="checkbox"
-                        checked={batchSelectedFiles.includes(c.filePath)}
+                        checked={batchSelectedFileSet.has(c.filePath)}
                         onChange={() =>
                           setBatchSelectedFiles((prev) =>
                             prev.includes(c.filePath)

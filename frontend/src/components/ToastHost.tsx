@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 
 export interface ToastMessage {
@@ -13,13 +13,37 @@ interface ToastHostProps {
 }
 
 const AUTO_DISMISS_MS: Record<ToastMessage['type'], number> = {
-  info: 2000,
-  success: 2200,
-  error: 4500,
+  info: 3000,
+  success: 3200,
+  error: 6000,
 };
 
 function hasOpenModalDialog(): boolean {
-  return Boolean(document.querySelector('dialog[open]'));
+  return Boolean(document.querySelector('dialog:modal'));
+}
+
+function mutationTouchesDialog(mutations: MutationRecord[]): boolean {
+  for (const m of mutations) {
+    if (m.type === 'attributes') {
+      if (m.target instanceof HTMLDialogElement || (m.target instanceof HTMLElement && m.target.tagName === 'DIALOG')) {
+        return true;
+      }
+      continue;
+    }
+    if (m.type === 'childList') {
+      for (const n of m.addedNodes) {
+        if (n instanceof HTMLElement && (n.tagName === 'DIALOG' || n.querySelector('dialog'))) {
+          return true;
+        }
+      }
+      for (const n of m.removedNodes) {
+        if (n instanceof HTMLElement && (n.tagName === 'DIALOG' || n.querySelector('dialog'))) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 function announceToast(text: string, setFallbackText: (v: string) => void) {
@@ -220,7 +244,7 @@ function ToastItem({
   );
 }
 
-export function ToastHost({ toasts, onDismiss }: ToastHostProps) {
+export const ToastHost = memo(function ToastHost({ toasts, onDismiss }: ToastHostProps) {
   const [heights, setHeights] = useState<Record<number, number>>({});
   const [modalOpen, setModalOpen] = useState<boolean>(() => hasOpenModalDialog());
   const [liveFallback, setLiveFallback] = useState('');
@@ -229,11 +253,18 @@ export function ToastHost({ toasts, onDismiss }: ToastHostProps) {
   const closeBtnMapRef = useRef<Map<number, HTMLButtonElement>>(new Map());
   const priorFocusRef = useRef<HTMLElement | null>(null);
 
-  // Track whether a modal <dialog open> is currently active
+  // Track whether a modal <dialog> (:modal) is currently active without reacting to table row churn
   useEffect(() => {
-    const syncModal = () => setModalOpen(hasOpenModalDialog());
+    const syncModal = () => {
+      const next = hasOpenModalDialog();
+      setModalOpen((prev) => (prev === next ? prev : next));
+    };
     syncModal();
-    const mo = new MutationObserver(syncModal);
+    const mo = new MutationObserver((mutations) => {
+      if (mutationTouchesDialog(mutations)) {
+        syncModal();
+      }
+    });
     mo.observe(document.body, {
       subtree: true,
       attributes: true,
@@ -243,8 +274,11 @@ export function ToastHost({ toasts, onDismiss }: ToastHostProps) {
     return () => mo.disconnect();
   }, []);
 
-  // Suppress non-error background toasts while a modal dialog is open; surface once dismissed
-  const visibleToasts = toasts.filter((t) => !modalOpen || t.type === 'error');
+  // Suppress non-error background toasts only while a modal dialog is open; non-modal drawers keep toasts visible
+  const visibleToasts = useMemo(
+    () => toasts.filter((t) => !modalOpen || t.type === 'error'),
+    [toasts, modalOpen]
+  );
 
   // Announce newly surfaced toasts via ariaNotify() (or hidden ARIA live fallback)
   useEffect(() => {
@@ -328,4 +362,4 @@ export function ToastHost({ toasts, onDismiss }: ToastHostProps) {
       </div>
     </>
   );
-}
+});

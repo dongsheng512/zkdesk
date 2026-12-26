@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ArrowDownToLine, ArrowUpFromLine, Trash2, X } from 'lucide-react';
 
 interface BulkActionBarProps {
@@ -11,7 +12,7 @@ interface BulkActionBarProps {
   onClear: () => void;
 }
 
-export function BulkActionBar({
+export const BulkActionBar = memo(function BulkActionBar({
   selectedCount,
   connectedCount,
   busy,
@@ -85,4 +86,4 @@ export function BulkActionBar({
       </button>
     </div>
   );
-}
+});

@@ -50,10 +50,79 @@ type Manager struct {
 	stdout     io.ReadCloser
 	logFile    *os.File
 	scanner    *bufio.Scanner
-	reqSeq     atomic.Uint64
-	activeProc atomic.Pointer[os.Process]
-	onReset    func()
-	startCmd   func() (*exec.Cmd, error) // optional test hook; nil uses Wine + zk_worker.exe
+	reqSeq   atomic.Uint64
+	procMu   sync.RWMutex
+	activeCmd *exec.Cmd
+	onReset  func()
+	startCmd func() (*exec.Cmd, error) // optional test hook; nil uses Wine + zk_worker.exe
+}
+
+const (
+	workerTeardownTimeout = 2 * time.Second
+	shutdownLockTimeout   = 2 * time.Second
+)
+
+func terminateCmd(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if cmd.Cancel != nil {
+		_ = cmd.Cancel()
+		return
+	}
+	_ = cmd.Process.Kill()
+}
+
+func waitCmdWithTimeout(cmd *exec.Cmd, timeout time.Duration) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
+func waitChanWithTimeout[T any](ch <-chan T, timeout time.Duration) {
+	select {
+	case <-ch:
+	case <-time.After(timeout):
+	}
+}
+
+func safeCallProgress(fn ProgressFunc, current, total int, message string) {
+	if fn == nil {
+		return
+	}
+	defer func() {
+		_ = recover()
+	}()
+	fn(current, total, message)
+}
+
+func (m *Manager) setActiveCmd(cmd *exec.Cmd) {
+	m.procMu.Lock()
+	m.activeCmd = cmd
+	m.procMu.Unlock()
+}
+
+func (m *Manager) takeActiveCmd() *exec.Cmd {
+	m.procMu.Lock()
+	cmd := m.activeCmd
+	m.activeCmd = nil
+	m.procMu.Unlock()
+	return cmd
+}
+
+func (m *Manager) killActiveCmd() {
+	m.procMu.RLock()
+	terminateCmd(m.activeCmd)
+	m.procMu.RUnlock()
 }
 
 func NewManager(dataDir string) *Manager {
@@ -175,7 +244,7 @@ func (m *Manager) ensureRunningLocked() error {
 	}
 	// Close parent's write end so EOF is observed when child exits.
 	_ = pw.Close()
-	m.activeProc.Store(cmd.Process)
+	m.setActiveCmd(cmd)
 
 	scanner := bufio.NewScanner(pr)
 	// Allow large JSON payloads (e.g. batch user bundles with base64 face photos)
@@ -212,20 +281,34 @@ func (m *Manager) ensureRunningLocked() error {
 	select {
 	case err := <-readyCh:
 		if err != nil {
-			m.activeProc.Store(nil)
+			active := m.takeActiveCmd()
+			if active == nil {
+				active = cmd
+			}
 			_ = stdin.Close()
-			_ = cmd.Process.Kill()
+			terminateCmd(active)
 			_ = pr.Close()
-			_ = cmd.Wait()
+			waitCmdWithTimeout(active, workerTeardownTimeout)
+			if m.logFile != nil {
+				_ = m.logFile.Close()
+				m.logFile = nil
+			}
 			return err
 		}
 	case <-time.After(30 * time.Second):
-		m.activeProc.Store(nil)
+		active := m.takeActiveCmd()
+		if active == nil {
+			active = cmd
+		}
 		_ = stdin.Close()
-		_ = cmd.Process.Kill()
+		terminateCmd(active)
 		_ = pr.Close()
-		<-readyCh
-		_ = cmd.Wait()
+		waitChanWithTimeout(readyCh, workerTeardownTimeout)
+		waitCmdWithTimeout(active, workerTeardownTimeout)
+		if m.logFile != nil {
+			_ = m.logFile.Close()
+			m.logFile = nil
+		}
 		return errors.New("Wine SDK Worker 启动超时")
 	}
 
@@ -238,20 +321,23 @@ func (m *Manager) ensureRunningLocked() error {
 
 func (m *Manager) resetLocked() bool {
 	wasRunning := m.cmd != nil || m.stdin != nil || m.stdout != nil || m.scanner != nil
-	m.activeProc.Store(nil)
+	active := m.takeActiveCmd()
+	if active == nil {
+		active = m.cmd
+	}
 	if m.stdin != nil {
 		_ = m.stdin.Close()
 		m.stdin = nil
 	}
-	if m.cmd != nil && m.cmd.Process != nil {
-		_ = m.cmd.Process.Kill()
+	if active != nil && active.Process != nil {
+		terminateCmd(active)
 	}
 	if m.stdout != nil {
 		_ = m.stdout.Close()
 		m.stdout = nil
 	}
-	if m.cmd != nil && m.cmd.Process != nil {
-		_ = m.cmd.Wait()
+	if active != nil && active.Process != nil {
+		waitCmdWithTimeout(active, workerTeardownTimeout)
 	}
 	if m.logFile != nil {
 		_ = m.logFile.Close()
@@ -335,9 +421,7 @@ func (m *Manager) CallWithIdleTimeout(ctx context.Context, idleTimeout time.Dura
 					default:
 					}
 				}
-				if onProgress != nil {
-					onProgress(resp.Current, resp.Total, resp.Message)
-				}
+				safeCallProgress(onProgress, resp.Current, resp.Total, resp.Message)
 				continue
 			}
 			ch <- readResult{resp: resp}
@@ -374,14 +458,14 @@ func (m *Manager) CallWithIdleTimeout(ctx context.Context, idleTimeout time.Dura
 			if m.resetLocked() {
 				resetNotify = m.onReset
 			}
-			<-ch
+			waitChanWithTimeout(ch, workerTeardownTimeout)
 			return fmt.Errorf("操作无响应超时 (%s，已超过 %s 无新进度)", action, idleTimeout)
 		case <-ctx.Done():
 			if m.resetLocked() {
 				resetNotify = m.onReset
 			}
 			// Wait for reader goroutine to exit cleanly (m.stdout was closed by resetLocked).
-			<-ch
+			waitChanWithTimeout(ch, workerTeardownTimeout)
 			return fmt.Errorf("操作超时或已取消 (%s)", action)
 		case r := <-ch:
 			if r.err != nil {
@@ -407,10 +491,38 @@ func (m *Manager) CallWithIdleTimeout(ctx context.Context, idleTimeout time.Dura
 func (m *Manager) Shutdown() {
 	if !m.mu.TryLock() {
 		// Abort any in-flight blocking RPC immediately so Shutdown never waits behind a device timeout.
-		if p := m.activeProc.Load(); p != nil {
-			_ = p.Kill()
+		m.killActiveCmd()
+		var (
+			handoffMu sync.Mutex
+			timedOut  bool
+			acquired  bool
+		)
+		lockedCh := make(chan struct{})
+		go func() {
+			m.mu.Lock()
+			handoffMu.Lock()
+			if timedOut {
+				handoffMu.Unlock()
+				m.mu.Unlock()
+				return
+			}
+			acquired = true
+			handoffMu.Unlock()
+			close(lockedCh)
+		}()
+		select {
+		case <-lockedCh:
+		case <-time.After(shutdownLockTimeout):
+			handoffMu.Lock()
+			didAcquire := acquired
+			if !didAcquire {
+				timedOut = true
+			}
+			handoffMu.Unlock()
+			if !didAcquire {
+				return
+			}
 		}
-		m.mu.Lock()
 	}
 	defer m.mu.Unlock()
 
@@ -428,11 +540,15 @@ func (m *Manager) Shutdown() {
 		}()
 		select {
 		case <-waitCh:
+			_ = m.takeActiveCmd()
 		case <-time.After(120 * time.Millisecond):
-			_ = cmd.Process.Kill()
-			<-waitCh
+			active := m.takeActiveCmd()
+			if active == nil {
+				active = cmd
+			}
+			terminateCmd(active)
+			waitChanWithTimeout(waitCh, workerTeardownTimeout)
 		}
-		m.activeProc.Store(nil)
 		if m.stdout != nil {
 			_ = m.stdout.Close()
 			m.stdout = nil

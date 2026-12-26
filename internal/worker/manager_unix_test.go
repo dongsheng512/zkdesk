@@ -3,9 +3,14 @@
 package worker
 
 import (
+	"context"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestLocateWineBinaryPrefersBundledRuntime(t *testing.T) {
@@ -54,5 +59,53 @@ func TestWineEnvForcesChineseUTF8Locale(t *testing.T) {
 		if vals[key] != "zh_CN.UTF-8" {
 			t.Fatalf("expected %s=zh_CN.UTF-8, got %q", key, vals[key])
 		}
+	}
+}
+
+func TestSetProcessGroupCancelKillsChildGroup(t *testing.T) {
+	pidFile := t.TempDir() + "/child.pid"
+	cmd := exec.CommandContext(context.Background(), "sh", "-c", "sleep 30 & echo $! > "+pidFile+"; wait")
+	setProcessGroupCancel(cmd)
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
+		t.Fatalf("expected Setpgid=true")
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start shell: %v", err)
+	}
+
+	var childPID int
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if childPID == 0 {
+		_ = cmd.Cancel()
+		_ = cmd.Wait()
+		t.Fatalf("child pid was not recorded")
+	}
+
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("Cancel failed: %v", err)
+	}
+	_ = cmd.Wait()
+
+	// Wait briefly for kernel to reap child process in killed group.
+	dead := false
+	for i := 0; i < 40; i++ {
+		if err := syscall.Kill(childPID, 0); err != nil {
+			dead = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !dead {
+		_ = syscall.Kill(childPID, syscall.SIGKILL)
+		t.Fatalf("expected grandchild pid %d to be terminated with process group", childPID)
 	}
 }

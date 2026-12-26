@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import { ProgressEvent } from '../../bindings/zk_mac/internal/models';
 
@@ -42,7 +42,7 @@ const NON_BLOCKING_TASKS = new Set([
  *   via popover="manual" so it never gets trapped beneath an open <dialog>'s backdrop.
  * - Write/delete hardware mutations keep the modal <dialog> (showModal) to prevent accidental edits.
  */
-export function ProgressModal({ progress }: ProgressModalProps) {
+export const ProgressModal = memo(function ProgressModal({ progress }: ProgressModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const floatingRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -189,4 +189,4 @@ export function ProgressModal({ progress }: ProgressModalProps) {
       )}
     </>
   );
-}
+});

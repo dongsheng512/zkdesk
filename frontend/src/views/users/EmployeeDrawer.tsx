@@ -224,6 +224,7 @@ export function EmployeeDrawer({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
       if (document.querySelector('dialog:modal')) return;
+      if (document.querySelector('[popover]:popover-open')) return;
       e.preventDefault();
       onCloseRef.current();
     };

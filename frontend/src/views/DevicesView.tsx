@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { memo, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -11,6 +11,7 @@ import {
   LayoutGrid,
   List,
   Loader2,
+  MonitorSmartphone,
   Plug,
   Plus,
   RefreshCw,
@@ -44,6 +45,32 @@ interface DevicesViewProps {
   onOpenDeviceLogs: (deviceId: string) => void;
   onNotify: (type: 'info' | 'success' | 'error', text: string) => void;
   setBusy: (v: boolean) => void;
+}
+
+const DEVICES_VIEW_MODE_KEY = 'zkdesk:devices_view_mode';
+
+function readStoredDevicesViewMode(): 'grid' | 'list' {
+  try {
+    return window.localStorage.getItem(DEVICES_VIEW_MODE_KEY) === 'grid' ? 'grid' : 'list';
+  } catch {
+    return 'list';
+  }
+}
+
+function isValidHostOrIP(value: string): boolean {
+  if (!value || /\s/.test(value)) return false;
+  // IPv4 check
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(value)) {
+    return value.split('.').every((part) => {
+      const n = Number(part);
+      return Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+  }
+  // Hostname / LAN domain check (no scheme/path)
+  if (value.length > 253) return false;
+  return /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/.test(
+    value
+  );
 }
 
 const emptyDevice = (): DeviceConfig => ({
@@ -81,10 +108,10 @@ function formatDeviceAddr(ip: string, port?: number): string {
   return port && port !== 4370 ? `${ip}:${port}` : ip;
 }
 
-export function DevicesView({
+export const DevicesView = memo(function DevicesView({
   devices,
   statuses,
-  runtime,
+  runtime: _runtime,
   busy,
   topbarCenterEl,
   topbarActionsEl,
@@ -99,19 +126,36 @@ export function DevicesView({
 }: DevicesViewProps) {
   const [editing, setEditing] = useState<DeviceConfig | null>(null);
   const [editingIsNew, setEditingIsNew] = useState(false);
+  const [portInput, setPortInput] = useState('4370');
+  const [formError, setFormError] = useState('');
+  const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<DeviceConfig | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const openCreateModal = () => {
     setEditingIsNew(true);
+    setFormError('');
+    setPortInput('4370');
     setEditing(emptyDevice());
   };
 
   const openEditModal = (dev: DeviceConfig) => {
     setEditingIsNew(false);
+    setFormError('');
+    setPortInput(String(dev.port || 4370));
     setEditing({ ...dev });
   };
   const [statusFilter, setStatusFilter] = useState<'all' | 'connected' | 'disconnected'>('all');
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('list');
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(readStoredDevicesViewMode);
+
+  const changeViewMode = (next: 'grid' | 'list') => {
+    setViewMode(next);
+    try {
+      window.localStorage.setItem(DEVICES_VIEW_MODE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [dismissedDriftKey, setDismissedDriftKey] = useState<string>('');
   const [pendingOp, setPendingOp] = useState<{
     deviceId: string;
@@ -211,21 +255,30 @@ export function DevicesView({
     try {
       const nextStatuses = { ...statuses };
       let okCnt = 0;
+      const failures: string[] = [];
       for (const dev of driftedDevices) {
         try {
           const st = await ZK.SyncDeviceTime(dev.id);
           nextStatuses[dev.id] = st;
-          if (!st.error) okCnt++;
-        } catch {
-          // keep looping remaining devices
+          if (!st.error) {
+            okCnt++;
+          } else {
+            failures.push(`${dev.name}（${st.error}）`);
+          }
+        } catch (err: any) {
+          failures.push(`${dev.name}（${err?.message || err}）`);
         }
       }
       onStatusesChange(nextStatuses);
       onAuditChanged();
-      onNotify(
-        okCnt === driftedDevices.length ? 'success' : 'info',
-        `已完成偏差校准：${okCnt} / ${driftedDevices.length} 台设备时间已同步`
-      );
+      if (failures.length === 0) {
+        onNotify('success', `已完成偏差校准：${okCnt} / ${driftedDevices.length} 台设备时间已同步`);
+      } else {
+        onNotify(
+          okCnt > 0 ? 'info' : 'error',
+          `偏差校准完成：成功 ${okCnt} / ${driftedDevices.length} 台；失败：${failures.join('、')}`
+        );
+      }
     } catch (err: any) {
       onNotify('error', `校准偏差设备失败：${err?.message || err}`);
     } finally {
@@ -308,21 +361,64 @@ export function DevicesView({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editing) return;
+    if (!editing || saving) return;
+
+    const id = editing.id.trim();
+    const name = editing.name.trim();
+    const ip = editing.ip.trim();
+    const sensorId = (editing.sensorId || '').trim();
+    const note = (editing.note || '').trim();
+    const rawPort = portInput.trim();
+    const portNum = rawPort ? Number(rawPort) : NaN;
+
+    if (!id) {
+      setFormError('请填写唯一的设备 ID');
+      return;
+    }
+    if (!name) {
+      setFormError('请填写设备显示名称');
+      return;
+    }
+    if (!isValidHostOrIP(ip)) {
+      setFormError('请填写有效的 IPv4 地址或主机名（如 192.168.1.201）');
+      return;
+    }
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      setFormError('端口必须为 1–65535 之间的整数');
+      return;
+    }
+
+    const payload: DeviceConfig = {
+      ...editing,
+      id,
+      name,
+      ip,
+      port: portNum,
+      sensorId,
+      note,
+    };
+
+    setFormError('');
+    setSaving(true);
     try {
-      const next = (await ZK.SaveDevice(editing)) || [];
+      const next = (await ZK.SaveDevice(payload)) || [];
       onDevicesChange(next);
       const latestSt = await ZK.GetCachedStatuses().catch(() => null);
       if (latestSt) onStatusesChange(latestSt);
       setEditing(null);
-      onNotify('success', `已保存设备配置：${editing.name || editing.id}`);
+      onNotify('success', `已保存设备配置：${payload.name}`);
     } catch (err: any) {
-      onNotify('error', `保存失败：${err?.message || err}`);
+      const msg = String(err?.message || err);
+      setFormError(`保存失败：${msg}`);
+      onNotify('error', `保存失败：${msg}`);
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleDelete = async () => {
-    if (!confirmDelete) return;
+    if (!confirmDelete || deleting) return;
+    setDeleting(true);
     try {
       const next = (await ZK.DeleteDevice(confirmDelete.id)) || [];
       onDevicesChange(next);
@@ -332,7 +428,40 @@ export function DevicesView({
       onNotify('info', `已移除设备配置：${confirmDelete.name}`);
     } catch (err: any) {
       onNotify('error', `删除失败：${err?.message || err}`);
+    } finally {
+      setDeleting(false);
     }
+  };
+
+  const renderEmptyState = () => {
+    if (devices.length === 0) {
+      return (
+        <div className="empty-state">
+          <MonitorSmartphone size={32} strokeWidth={1.5} />
+          <div>尚未添加任何考勤机，点击「新增设备」填写 IP 与端口即可开始使用</div>
+          <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={openCreateModal}>
+            <Plus size={13} /> 新增设备
+          </button>
+        </div>
+      );
+    }
+    const label = statusFilter === 'connected' ? '当前没有已连接的考勤机' : '当前没有未连接的考勤机';
+    return (
+      <div className="empty-state">
+        <MonitorSmartphone size={30} strokeWidth={1.5} />
+        <div>{label}</div>
+        <div style={{ display: 'inline-flex', gap: 8 }}>
+          <button type="button" className="btn btn-sm" onClick={() => setStatusFilter('all')}>
+            查看全部设备 ({devices.length})
+          </button>
+          {statusFilter === 'connected' && (
+            <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={handleConnectAll}>
+              <Plug size={13} /> 全部连接
+            </button>
+          )}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -340,13 +469,19 @@ export function DevicesView({
       {topbarCenterEl &&
         createPortal(
           <div className="topbar-segmented" role="group" aria-label="按连接状态筛选">
-            <button type="button" className={statusFilter === 'all' ? 'active' : ''} onClick={() => setStatusFilter('all')}>
+            <button
+              type="button"
+              className={statusFilter === 'all' ? 'active' : ''}
+              aria-pressed={statusFilter === 'all'}
+              onClick={() => setStatusFilter('all')}
+            >
               全部
               <span className="topbar-tab-count">{devices.length}</span>
             </button>
             <button
               type="button"
               className={statusFilter === 'connected' ? 'active' : ''}
+              aria-pressed={statusFilter === 'connected'}
               onClick={() => setStatusFilter('connected')}
             >
               已连接
@@ -355,6 +490,7 @@ export function DevicesView({
             <button
               type="button"
               className={statusFilter === 'disconnected' ? 'active' : ''}
+              aria-pressed={statusFilter === 'disconnected'}
               onClick={() => setStatusFilter('disconnected')}
             >
               未连接
@@ -428,9 +564,10 @@ export function DevicesView({
             <button
               type="button"
               className={viewMode === 'list' ? 'active' : ''}
+              aria-pressed={viewMode === 'list'}
               title="紧凑列表视图（默认，适合多台设备全览）"
               aria-label="列表视图"
-              onClick={() => setViewMode('list')}
+              onClick={() => changeViewMode('list')}
               style={{ display: 'inline-flex', alignItems: 'center', padding: '4px 8px' }}
             >
               <List size={13} />
@@ -438,9 +575,10 @@ export function DevicesView({
             <button
               type="button"
               className={viewMode === 'grid' ? 'active' : ''}
+              aria-pressed={viewMode === 'grid'}
               title="卡片视图"
               aria-label="卡片视图"
-              onClick={() => setViewMode('grid')}
+              onClick={() => changeViewMode('grid')}
               style={{ display: 'inline-flex', alignItems: 'center', padding: '4px 8px' }}
             >
               <LayoutGrid size={13} />
@@ -467,16 +605,9 @@ export function DevicesView({
         </div>
       </div>
 
-      {runtime && !runtime.ready && (
-        <div className="notice-bar error">
-          <span>64 位 SDK 引擎尚未就绪：{runtime.error || '请检查运行环境配置'}</span>
-          <button type="button" className="btn btn-sm" onClick={onRefreshRuntime}>
-            重试检查
-          </button>
-        </div>
-      )}
-
-      {viewMode === 'grid' ? (
+      {filteredDevices.length === 0 ? (
+        <div className="table-card">{renderEmptyState()}</div>
+      ) : viewMode === 'grid' ? (
         <div className="device-grid">
           {filteredDevices.map((dev) => {
             const st = statuses[dev.id];
@@ -908,7 +1039,13 @@ export function DevicesView({
             ? '保存后可在设备列表一键连接并同步数据'
             : `设备 ID：${editing?.id || ''}`
         }
-        onClose={() => setEditing(null)}
+        onClose={() => {
+          if (!saving) {
+            setEditing(null);
+            setFormError('');
+          }
+        }}
+        preventClose={saving}
         lightDismiss={false}
         footer={
           <>
@@ -916,27 +1053,48 @@ export function DevicesView({
               <button
                 type="button"
                 className="btn btn-ghost"
+                disabled={saving}
                 style={{ marginRight: 'auto', color: 'var(--danger)' }}
                 onClick={() => {
                   const target = devices.find((d) => d.id === editing.id);
                   setEditing(null);
+                  setFormError('');
                   if (target) setConfirmDelete(target);
                 }}
               >
                 <Trash2 size={13} /> 移除设备配置
               </button>
             )}
-            <button type="button" className="btn" onClick={() => setEditing(null)}>
+            <button
+              type="button"
+              className="btn"
+              disabled={saving}
+              onClick={() => {
+                setEditing(null);
+                setFormError('');
+              }}
+            >
               取消
             </button>
-            <button type="submit" form="device-edit-form" className="btn btn-primary">
-              保存配置
+            <button type="submit" form="device-edit-form" className="btn btn-primary" disabled={saving}>
+              {saving ? (
+                <>
+                  <Loader2 size={13} className="spin" /> 保存中…
+                </>
+              ) : (
+                '保存配置'
+              )}
             </button>
           </>
         }
       >
         {editing && (
-          <form id="device-edit-form" onSubmit={handleSave} className="form-grid">
+          <form id="device-edit-form" onSubmit={handleSave} className="form-grid" noValidate>
+            {formError && (
+              <div className="notice-bar error field full" role="alert">
+                <span>{formError}</span>
+              </div>
+            )}
             <div className="field">
               <label htmlFor="dev-id">
                 设备 ID（唯一{!editingIsNew ? '，编辑时不可修改' : ''}）
@@ -945,9 +1103,12 @@ export function DevicesView({
                 id="dev-id"
                 className="input"
                 required
-                disabled={!editingIsNew}
+                disabled={!editingIsNew || saving}
                 value={editing.id}
-                onChange={(e) => setEditing({ ...editing, id: e.target.value })}
+                onChange={(e) => {
+                  setEditing({ ...editing, id: e.target.value });
+                  if (formError) setFormError('');
+                }}
                 placeholder="如 230"
                 autoFocus={editingIsNew}
               />
@@ -958,31 +1119,47 @@ export function DevicesView({
                 id="dev-name"
                 className="input"
                 required
+                disabled={saving}
                 autoFocus={!editingIsNew}
                 value={editing.name}
-                onChange={(e) => setEditing({ ...editing, name: e.target.value })}
+                onChange={(e) => {
+                  setEditing({ ...editing, name: e.target.value });
+                  if (formError) setFormError('');
+                }}
                 placeholder="如 考勤机 230 (xFace600)"
               />
             </div>
             <div className="field">
-              <label htmlFor="dev-ip">IP 地址</label>
+              <label htmlFor="dev-ip">IP 地址 / 主机名</label>
               <input
                 id="dev-ip"
                 className="input mono"
                 required
+                disabled={saving}
                 value={editing.ip}
-                onChange={(e) => setEditing({ ...editing, ip: e.target.value })}
+                onChange={(e) => {
+                  setEditing({ ...editing, ip: e.target.value });
+                  if (formError) setFormError('');
+                }}
                 placeholder="192.168.1.201"
               />
             </div>
             <div className="field">
-              <label htmlFor="dev-port">端口</label>
+              <label htmlFor="dev-port">端口（1–65535）</label>
               <input
                 id="dev-port"
                 type="number"
+                min={1}
+                max={65535}
+                step={1}
                 className="input mono"
-                value={editing.port}
-                onChange={(e) => setEditing({ ...editing, port: Number(e.target.value) || 4370 })}
+                disabled={saving}
+                value={portInput}
+                onChange={(e) => {
+                  setPortInput(e.target.value);
+                  if (formError) setFormError('');
+                }}
+                placeholder="4370"
               />
             </div>
             <div className="field">
@@ -991,6 +1168,7 @@ export function DevicesView({
                 id="dev-pwd"
                 type="number"
                 className="input mono"
+                disabled={saving}
                 value={editing.password}
                 onChange={(e) => setEditing({ ...editing, password: Number(e.target.value) || 0 })}
               />
@@ -1000,6 +1178,7 @@ export function DevicesView({
               <input
                 id="dev-sensor"
                 className="input mono"
+                disabled={saving}
                 value={editing.sensorId}
                 onChange={(e) => setEditing({ ...editing, sensorId: e.target.value })}
                 placeholder="如 30"
@@ -1010,6 +1189,7 @@ export function DevicesView({
               <input
                 id="dev-note"
                 className="input"
+                disabled={saving}
                 value={editing.note}
                 onChange={(e) => setEditing({ ...editing, note: e.target.value })}
               />
@@ -1018,6 +1198,7 @@ export function DevicesView({
               <label className="check-item">
                 <input
                   type="checkbox"
+                  disabled={saving}
                   checked={editing.enabled}
                   onChange={(e) => setEditing({ ...editing, enabled: e.target.checked })}
                 />
@@ -1032,15 +1213,24 @@ export function DevicesView({
         open={!!confirmDelete}
         tone="danger"
         title="确认移除设备配置"
-        onClose={() => setConfirmDelete(null)}
+        onClose={() => {
+          if (!deleting) setConfirmDelete(null);
+        }}
+        preventClose={deleting}
         width={420}
         footer={
           <>
-            <button type="button" className="btn" autoFocus onClick={() => setConfirmDelete(null)}>
+            <button type="button" className="btn" autoFocus disabled={deleting} onClick={() => setConfirmDelete(null)}>
               取消
             </button>
-            <button type="button" className="btn btn-danger" onClick={handleDelete}>
-              确认移除
+            <button type="button" className="btn btn-danger" disabled={deleting} onClick={handleDelete}>
+              {deleting ? (
+                <>
+                  <Loader2 size={13} className="spin" /> 移除中…
+                </>
+              ) : (
+                '确认移除'
+              )}
             </button>
           </>
         }
@@ -1051,4 +1241,4 @@ export function DevicesView({
       </ModalDialog>
     </>
   );
-}
+});

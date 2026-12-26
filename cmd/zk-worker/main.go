@@ -111,9 +111,24 @@ func boolVal(v ole.VARIANT) bool {
 }
 
 func invokeExact(disp *ole.IDispatch, method string, args ...ole.VARIANT) (ole.VARIANT, error) {
-	dispid, err := disp.GetIDsOfName([]string{method})
-	if err != nil {
-		return ole.VARIANT{}, fmt.Errorf("GetIDsOfName(%s): %w", method, err)
+	return invokeExactCached(disp, nil, method, args...)
+}
+
+func invokeExactCached(disp *ole.IDispatch, cache map[string]int32, method string, args ...ole.VARIANT) (ole.VARIANT, error) {
+	var id int32
+	cached := false
+	if cache != nil {
+		id, cached = cache[method]
+	}
+	if !cached {
+		dispid, err := disp.GetIDsOfName([]string{method})
+		if err != nil {
+			return ole.VARIANT{}, fmt.Errorf("GetIDsOfName(%s): %w", method, err)
+		}
+		id = dispid[0]
+		if cache != nil {
+			cache[method] = id
+		}
 	}
 	var dp dispParams
 	n := len(args)
@@ -135,7 +150,7 @@ func invokeExact(disp *ole.IDispatch, method string, args ...ole.VARIANT) (ole.V
 	hr, _, _ := syscall.SyscallN(
 		disp.VTable().Invoke,
 		uintptr(unsafe.Pointer(disp)),
-		uintptr(dispid[0]),
+		uintptr(id),
 		uintptr(unsafe.Pointer(ole.IID_NULL)),
 		uintptr(0),
 		uintptr(ole.DISPATCH_METHOD),
@@ -328,8 +343,9 @@ func paramStrSlice(m map[string]any, k string) []string {
 // ==================== ZK Session Wrapper ====================
 
 type zkHandle struct {
-	unk  *ole.IUnknown
-	disp *ole.IDispatch
+	unk     *ole.IUnknown
+	disp    *ole.IDispatch
+	dispids map[string]int32
 }
 
 func newZKHandle() (*zkHandle, error) {
@@ -342,7 +358,11 @@ func newZKHandle() (*zkHandle, error) {
 		unk.Release()
 		return nil, fmt.Errorf("QueryInterface(IDispatch): %w", err)
 	}
-	return &zkHandle{unk: unk, disp: disp}, nil
+	return &zkHandle{unk: unk, disp: disp, dispids: make(map[string]int32, 24)}, nil
+}
+
+func (h *zkHandle) invoke(method string, args ...ole.VARIANT) (ole.VARIANT, error) {
+	return invokeExactCached(h.disp, h.dispids, method, args...)
 }
 
 func (h *zkHandle) close() {
@@ -350,10 +370,11 @@ func (h *zkHandle) close() {
 		return
 	}
 	if h.disp != nil {
-		_, _ = invokeExact(h.disp, "Disconnect")
+		_, _ = h.invoke("Disconnect")
 		h.disp.Release()
 		h.disp = nil
 	}
+	h.dispids = nil
 	if h.unk != nil {
 		h.unk.Release()
 		h.unk = nil
@@ -362,7 +383,7 @@ func (h *zkHandle) close() {
 
 func (h *zkHandle) getLastError() int32 {
 	var code int32
-	r, err := invokeExact(h.disp, "GetLastError", vI4Ref(&code))
+	r, err := h.invoke("GetLastError", vI4Ref(&code))
 	if err == nil {
 		_ = r.Clear()
 	}
@@ -383,13 +404,13 @@ func isSafeFileToken(s string) bool {
 }
 
 func (h *zkHandle) connect(ip string, port, password int) error {
-	rPwd, err := invokeExact(h.disp, "SetCommPassword", vI4(int32(password)))
+	rPwd, err := h.invoke("SetCommPassword", vI4(int32(password)))
 	if err != nil {
 		return err
 	}
 	_ = rPwd.Clear()
 	vIP, pIP := vBSTR(ip)
-	r, err := invokeExact(h.disp, "Connect_Net", vIP, vI4(int32(port)))
+	r, err := h.invoke("Connect_Net", vIP, vI4(int32(port)))
 	_ = ole.SysFreeString(pIP)
 	if err != nil {
 		return err
@@ -403,14 +424,14 @@ func (h *zkHandle) connect(ip string, port, password int) error {
 }
 
 func (h *zkHandle) enableDevice(mn int32, enabled bool) {
-	r, err := invokeExact(h.disp, "EnableDevice", vI4(mn), vBool(enabled))
+	r, err := h.invoke("EnableDevice", vI4(mn), vBool(enabled))
 	if err == nil {
 		_ = r.Clear()
 	}
 }
 
 func (h *zkHandle) refreshData(mn int32) {
-	r, err := invokeExact(h.disp, "RefreshData", vI4(mn))
+	r, err := h.invoke("RefreshData", vI4(mn))
 	if err == nil {
 		_ = r.Clear()
 	}
@@ -419,7 +440,7 @@ func (h *zkHandle) refreshData(mn int32) {
 func (h *zkHandle) getSysOption(mn int32, key string) string {
 	vK, pK := vBSTR(key)
 	var outPtr *int16
-	r, err := invokeExact(h.disp, "GetSysOption", vI4(mn), vK, vBSTRRef(&outPtr))
+	r, err := h.invoke("GetSysOption", vI4(mn), vK, vBSTRRef(&outPtr))
 	_ = ole.SysFreeString(pK)
 	if err != nil {
 		_ = readAndFreeBSTR(&outPtr)
@@ -436,7 +457,7 @@ func (h *zkHandle) getSysOption(mn int32, key string) string {
 
 func (h *zkHandle) getStatus(mn int32, code int32) int {
 	var val int32
-	r, err := invokeExact(h.disp, "GetDeviceStatus", vI4(mn), vI4(code), vI4Ref(&val))
+	r, err := h.invoke("GetDeviceStatus", vI4(mn), vI4(code), vI4Ref(&val))
 	if err != nil {
 		return 0
 	}
@@ -450,7 +471,7 @@ func (h *zkHandle) getStatus(mn int32, code int32) int {
 
 func (h *zkHandle) getDeviceTime(mn int32) (string, bool) {
 	var y, m, d, hr, mi, sec int32
-	r, err := invokeExact(h.disp, "GetDeviceTime",
+	r, err := h.invoke("GetDeviceTime",
 		vI4(mn), vI4Ref(&y), vI4Ref(&m), vI4Ref(&d), vI4Ref(&hr), vI4Ref(&mi), vI4Ref(&sec))
 	if err != nil {
 		return "", false
@@ -465,7 +486,7 @@ func (h *zkHandle) getDeviceTime(mn int32) (string, bool) {
 
 func (h *zkHandle) getSerialNumber(mn int32) string {
 	var ptr *int16
-	r, err := invokeExact(h.disp, "GetSerialNumber", vI4(mn), vBSTRRef(&ptr))
+	r, err := h.invoke("GetSerialNumber", vI4(mn), vBSTRRef(&ptr))
 	if err != nil {
 		_ = readAndFreeBSTR(&ptr)
 		return ""
@@ -481,7 +502,7 @@ func (h *zkHandle) getSerialNumber(mn int32) string {
 
 func (h *zkHandle) getFirmwareVersion(mn int32) string {
 	var ptr *int16
-	r, err := invokeExact(h.disp, "GetFirmwareVersion", vI4(mn), vBSTRRef(&ptr))
+	r, err := h.invoke("GetFirmwareVersion", vI4(mn), vBSTRRef(&ptr))
 	if err != nil {
 		_ = readAndFreeBSTR(&ptr)
 		return ""
@@ -495,34 +516,39 @@ func (h *zkHandle) getFirmwareVersion(mn int32) string {
 	return val
 }
 
-func (h *zkHandle) getStrCardNumber() string {
+func (h *zkHandle) getStrCardNumberErr() (string, error) {
 	var ptr *int16
-	r, err := invokeExact(h.disp, "GetStrCardNumber", vBSTRRef(&ptr))
+	r, err := h.invoke("GetStrCardNumber", vBSTRRef(&ptr))
 	if err != nil {
 		_ = readAndFreeBSTR(&ptr)
-		return ""
+		return "", err
 	}
 	ok := boolVal(r)
 	_ = r.Clear()
 	val := strings.TrimSpace(readAndFreeBSTR(&ptr))
 	if !ok || val == "0" {
-		return ""
+		return "", nil
 	}
+	return val, nil
+}
+
+func (h *zkHandle) getStrCardNumber() string {
+	val, _ := h.getStrCardNumberErr()
 	return val
 }
 
-func (h *zkHandle) ssrGetUserInfo(mn int32, pin string) (name, pwd string, priv int32, enabled bool, card string, ok bool) {
+func (h *zkHandle) ssrGetUserInfo(mn int32, pin string) (name, pwd string, priv int32, enabled bool, card string, ok bool, readErr error) {
 	vPin, pPin := vBSTR(pin)
 	var namePtr, pwdPtr *int16
 	var pr int32
 	var en int16
-	r, err := invokeExact(h.disp, "SSR_GetUserInfo",
+	r, err := h.invoke("SSR_GetUserInfo",
 		vI4(mn), vPin, vBSTRRef(&namePtr), vBSTRRef(&pwdPtr), vI4Ref(&pr), vBoolRef(&en))
 	_ = ole.SysFreeString(pPin)
 	if err != nil {
 		_ = readAndFreeBSTR(&namePtr)
 		_ = readAndFreeBSTR(&pwdPtr)
-		return "", "", 0, false, "", false
+		return "", "", 0, false, "", false, err
 	}
 	ok = boolVal(r)
 	_ = r.Clear()
@@ -531,7 +557,12 @@ func (h *zkHandle) ssrGetUserInfo(mn int32, pin string) (name, pwd string, priv 
 	priv = pr
 	enabled = en != 0
 	if ok {
-		card = h.getStrCardNumber()
+		card, readErr = h.getStrCardNumberErr()
+	} else {
+		// Distinguish SDK I/O or connection failure from normal "user not found".
+		if code := h.getLastError(); code == -2 || code == -5 || code == -7 {
+			readErr = fmt.Errorf("读取员工 %s 信息失败 (SDK错误码=%d)", pin, code)
+		}
 	}
 	return
 }
@@ -548,7 +579,7 @@ func normalizeCardForSet(card string) string {
 
 func (h *zkHandle) setStrCardNumber(card string) {
 	vC, pC := vBSTR(normalizeCardForSet(card))
-	r, err := invokeExact(h.disp, "SetStrCardNumber", vC)
+	r, err := h.invoke("SetStrCardNumber", vC)
 	_ = ole.SysFreeString(pC)
 	if err == nil {
 		_ = r.Clear()
@@ -558,7 +589,7 @@ func (h *zkHandle) setStrCardNumber(card string) {
 func (h *zkHandle) listFacePhotoPINs(mn int32) map[string]bool {
 	pins := map[string]bool{}
 	var ptr *int16
-	r, err := invokeExact(h.disp, "GetUserFacePhotoNames", vI4(mn), vBSTRRef(&ptr))
+	r, err := h.invoke("GetUserFacePhotoNames", vI4(mn), vBSTRRef(&ptr))
 	if err != nil {
 		_ = readAndFreeBSTR(&ptr)
 		return pins
@@ -589,7 +620,7 @@ func (h *zkHandle) getFacePhotoBase64(mn int32, pin string) (string, int, error)
 	vName, pName := vBSTR(pin + ".jpg")
 	var dataPtr *int16
 	var length int32
-	r, err := invokeExact(h.disp, "GetUserFacePhotoByNameEx", vI4(mn), vName, vBSTRRef(&dataPtr), vI4Ref(&length))
+	r, err := h.invoke("GetUserFacePhotoByNameEx", vI4(mn), vName, vBSTRRef(&dataPtr), vI4Ref(&length))
 	_ = ole.SysFreeString(pName)
 	if err != nil {
 		_ = readAndFreeBSTR(&dataPtr)
@@ -612,7 +643,7 @@ func (h *zkHandle) getUserTmpExStr(mn int32, pin string, fid int32) (int32, stri
 	vPin, pPin := vBSTR(pin)
 	var flag, tmpLen int32
 	var tmpPtr *int16
-	r, err := invokeExact(h.disp, "GetUserTmpExStr",
+	r, err := h.invoke("GetUserTmpExStr",
 		vI4(mn), vPin, vI4(fid), vI4Ref(&flag), vBSTRRef(&tmpPtr), vI4Ref(&tmpLen))
 	_ = ole.SysFreeString(pPin)
 	if err != nil {
@@ -642,7 +673,7 @@ func (h *zkHandle) readDeviceInfo(mn int32) map[string]any {
 	faceCnt := h.getStatus(mn, 21)
 
 	var photoCnt int32
-	if r, err := invokeExact(h.disp, "GetUserFacePhotoCount", vI4(mn), vI4Ref(&photoCnt)); err == nil {
+	if r, err := h.invoke("GetUserFacePhotoCount", vI4(mn), vI4Ref(&photoCnt)); err == nil {
 		if boolVal(r) && int(photoCnt) > faceCnt {
 			faceCnt = int(photoCnt)
 		}
@@ -840,7 +871,7 @@ func (w *Worker) handleListUsers(p map[string]any) (any, error) {
 	defer w.release(h, persist)
 
 	facePINs := h.listFacePhotoPINs(mn)
-	r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn))
+	r, err := h.invoke("ReadAllUserID", vI4(mn))
 	if err != nil {
 		return nil, fmt.Errorf("读取人员索引失败: %w", err)
 	}
@@ -852,7 +883,7 @@ func (w *Worker) handleListUsers(p map[string]any) (any, error) {
 		}
 	}
 	if includeFP {
-		rFP, err := invokeExact(h.disp, "ReadAllTemplate", vI4(mn))
+		rFP, err := h.invoke("ReadAllTemplate", vI4(mn))
 		if err != nil {
 			return nil, fmt.Errorf("读取指纹模板缓存失败: %w", err)
 		}
@@ -864,7 +895,7 @@ func (w *Worker) handleListUsers(p map[string]any) (any, error) {
 		var pinPtr, namePtr, pwdPtr *int16
 		var priv int32
 		var enabled int16
-		r, err := invokeExact(h.disp, "SSR_GetAllUserInfo",
+		r, err := h.invoke("SSR_GetAllUserInfo",
 			vI4(mn), vBSTRRef(&pinPtr), vBSTRRef(&namePtr), vBSTRRef(&pwdPtr), vI4Ref(&priv), vBoolRef(&enabled))
 		if err != nil {
 			_ = readAndFreeBSTR(&pinPtr)
@@ -1014,9 +1045,14 @@ func (w *Worker) handleUpsertUser(p map[string]any) (any, error) {
 	}
 	defer w.release(h, persist)
 
-	// Preserve existing card / password on device when left blank so renaming never wipes them
+	// Preserve existing card / password on device when left blank so renaming never wipes them.
+	// Abort if reading existing credentials fails rather than silently overwriting them with empty values.
 	if (preserveCard && card == "") || (preservePwd && upwd == "") {
-		if _, oldPwd, _, _, oldCard, found := h.ssrGetUserInfo(mn, pin); found {
+		_, oldPwd, _, _, oldCard, found, readErr := h.ssrGetUserInfo(mn, pin)
+		if readErr != nil {
+			return nil, fmt.Errorf("读取员工 %s 现有卡号/密码失败，已中止写入以防覆盖清空: %w", pin, readErr)
+		}
+		if found {
 			if preserveCard && card == "" && oldCard != "" {
 				card = oldCard
 			}
@@ -1035,7 +1071,7 @@ func (w *Worker) handleUpsertUser(p map[string]any) (any, error) {
 	vPin, pPin := vBSTR(pin)
 	vName, pName := vBSTR(encodeZKStr(name))
 	vPwd, pPwd := vBSTR(encodeZKStr(upwd))
-	r, err := invokeExact(h.disp, "SSR_SetUserInfo", vI4(mn), vPin, vName, vPwd, vI4(priv), vBool(enabled))
+	r, err := h.invoke("SSR_SetUserInfo", vI4(mn), vPin, vName, vPwd, vI4(priv), vBool(enabled))
 	_ = ole.SysFreeString(pPin)
 	_ = ole.SysFreeString(pName)
 	_ = ole.SysFreeString(pPwd)
@@ -1071,7 +1107,7 @@ func (w *Worker) handleClearUserBiometric(p map[string]any) (any, error) {
 		invokeErrs := 0
 		for fid := int32(0); fid < 10; fid++ {
 			vPin, pPin := vBSTR(pin)
-			if r, err := invokeExact(h.disp, "SSR_DeleteEnrollData", vI4(mn), vPin, vI4(fid)); err == nil {
+			if r, err := h.invoke("SSR_DeleteEnrollData", vI4(mn), vPin, vI4(fid)); err == nil {
 				if boolVal(r) {
 					cleared++
 				}
@@ -1087,7 +1123,10 @@ func (w *Worker) handleClearUserBiometric(p map[string]any) (any, error) {
 		h.refreshData(mn)
 		return map[string]any{"pin": pin, "target": target, "cleared": cleared}, nil
 	case "password":
-		oldName, _, oldPriv, oldEn, oldCard, found := h.ssrGetUserInfo(mn, pin)
+		oldName, _, oldPriv, oldEn, oldCard, found, readErr := h.ssrGetUserInfo(mn, pin)
+		if readErr != nil {
+			return nil, fmt.Errorf("读取员工 %s 信息失败: %w", pin, readErr)
+		}
 		if !found {
 			return nil, fmt.Errorf("设备上未找到工号 %s", pin)
 		}
@@ -1095,7 +1134,7 @@ func (w *Worker) handleClearUserBiometric(p map[string]any) (any, error) {
 		vPin, pPin := vBSTR(pin)
 		vName, pName := vBSTR(encodeZKStr(oldName))
 		vPwd, pPwd := vBSTR("")
-		r, err := invokeExact(h.disp, "SSR_SetUserInfo", vI4(mn), vPin, vName, vPwd, vI4(oldPriv), vBool(oldEn))
+		r, err := h.invoke("SSR_SetUserInfo", vI4(mn), vPin, vName, vPwd, vI4(oldPriv), vBool(oldEn))
 		_ = ole.SysFreeString(pPin)
 		_ = ole.SysFreeString(pName)
 		_ = ole.SysFreeString(pPwd)
@@ -1112,14 +1151,14 @@ func (w *Worker) handleClearUserBiometric(p map[string]any) (any, error) {
 	case "face":
 		okPhoto := false
 		vPhoto, pPhoto := vBSTR(pin + ".jpg")
-		if r, err := invokeExact(h.disp, "DeleteUserPhoto", vI4(mn), vPhoto); err == nil {
+		if r, err := h.invoke("DeleteUserPhoto", vI4(mn), vPhoto); err == nil {
 			okPhoto = boolVal(r)
 			_ = r.Clear()
 		}
 		_ = ole.SysFreeString(pPhoto)
 		okFace := false
 		vPin, pPin := vBSTR(pin)
-		if r, err := invokeExact(h.disp, "DelUserFace", vI4(mn), vPin, vI4(50)); err == nil {
+		if r, err := h.invoke("DelUserFace", vI4(mn), vPin, vI4(50)); err == nil {
 			okFace = boolVal(r)
 			_ = r.Clear()
 		}
@@ -1148,7 +1187,7 @@ func (w *Worker) handleDeleteUser(p map[string]any) (any, error) {
 	defer h.enableDevice(mn, true)
 
 	vPin, pPin := vBSTR(pin)
-	r, err := invokeExact(h.disp, "SSR_DeleteEnrollData", vI4(mn), vPin, vI4(12))
+	r, err := h.invoke("SSR_DeleteEnrollData", vI4(mn), vPin, vI4(12))
 	_ = ole.SysFreeString(pPin)
 	if err != nil {
 		return nil, err
@@ -1159,7 +1198,7 @@ func (w *Worker) handleDeleteUser(p map[string]any) (any, error) {
 		return nil, fmt.Errorf("删除员工 %s 失败 (SDK错误码=%d)", pin, h.getLastError())
 	}
 	vPhoto, pPhoto := vBSTR(pin + ".jpg")
-	if r2, err2 := invokeExact(h.disp, "DeleteUserPhoto", vI4(mn), vPhoto); err2 == nil {
+	if r2, err2 := h.invoke("DeleteUserPhoto", vI4(mn), vPhoto); err2 == nil {
 		_ = r2.Clear()
 	}
 	_ = ole.SysFreeString(pPhoto)
@@ -1205,7 +1244,7 @@ func (w *Worker) handleUploadFacePhoto(p map[string]any) (any, error) {
 	defer h.enableDevice(mn, true)
 
 	vPath, pPath := vBSTR(uploadPath)
-	r, err := invokeExact(h.disp, "SendUserFacePhoto", vI4(mn), vPath)
+	r, err := h.invoke("SendUserFacePhoto", vI4(mn), vPath)
 	_ = ole.SysFreeString(pPath)
 	if err != nil {
 		return nil, err
@@ -1235,7 +1274,7 @@ func (w *Worker) handleDeleteFacePhoto(p map[string]any) (any, error) {
 	okPhoto := false
 	var errPhoto error
 	vPhoto, pPhoto := vBSTR(pin + ".jpg")
-	if r, err := invokeExact(h.disp, "DeleteUserPhoto", vI4(mn), vPhoto); err == nil {
+	if r, err := h.invoke("DeleteUserPhoto", vI4(mn), vPhoto); err == nil {
 		okPhoto = boolVal(r)
 		_ = r.Clear()
 	} else {
@@ -1246,7 +1285,7 @@ func (w *Worker) handleDeleteFacePhoto(p map[string]any) (any, error) {
 	okFace := false
 	var errFace error
 	vPin, pPin := vBSTR(pin)
-	if r, err := invokeExact(h.disp, "DelUserFace", vI4(mn), vPin, vI4(50)); err == nil {
+	if r, err := h.invoke("DelUserFace", vI4(mn), vPin, vI4(50)); err == nil {
 		okFace = boolVal(r)
 		_ = r.Clear()
 	} else {
@@ -1286,7 +1325,7 @@ func (w *Worker) handleReadUserBundle(reqID string, p map[string]any) (any, erro
 	if wantFace {
 		facePINs = h.listFacePhotoPINs(mn)
 	}
-	r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn))
+	r, err := h.invoke("ReadAllUserID", vI4(mn))
 	if err != nil {
 		return nil, fmt.Errorf("读取源设备人员索引失败: %w", err)
 	}
@@ -1298,7 +1337,7 @@ func (w *Worker) handleReadUserBundle(reqID string, p map[string]any) (any, erro
 		}
 	}
 	if wantFP {
-		rFP, err := invokeExact(h.disp, "ReadAllTemplate", vI4(mn))
+		rFP, err := h.invoke("ReadAllTemplate", vI4(mn))
 		if err != nil {
 			return nil, fmt.Errorf("读取源设备指纹模板缓存失败: %w", err)
 		}
@@ -1313,7 +1352,7 @@ func (w *Worker) handleReadUserBundle(reqID string, p map[string]any) (any, erro
 		var pinPtr, namePtr, pwdPtr *int16
 		var priv int32
 		var enabled int16
-		r, err := invokeExact(h.disp, "SSR_GetAllUserInfo",
+		r, err := h.invoke("SSR_GetAllUserInfo",
 			vI4(mn), vBSTRRef(&pinPtr), vBSTRRef(&namePtr), vBSTRRef(&pwdPtr), vI4Ref(&priv), vBoolRef(&enabled))
 		if err != nil {
 			_ = readAndFreeBSTR(&pinPtr)
@@ -1435,22 +1474,24 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 			}
 			emitProgress(reqID, 0, total, "正在读取设备现有卡号/密码映射...")
 			readAllOK := false
-			if r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn)); err == nil {
+			if r, err := h.invoke("ReadAllUserID", vI4(mn)); err == nil {
 				readAllOK = boolVal(r)
 				_ = r.Clear()
 			}
 			if readAllOK {
 				existingUsers = make(map[string]existingUserCred)
+				readErr := false
 				for {
 					var pinPtr, namePtr, pwdPtr *int16
 					var priv int32
 					var enabled int16
-					r, err := invokeExact(h.disp, "SSR_GetAllUserInfo",
+					r, err := h.invoke("SSR_GetAllUserInfo",
 						vI4(mn), vBSTRRef(&pinPtr), vBSTRRef(&namePtr), vBSTRRef(&pwdPtr), vI4Ref(&priv), vBoolRef(&enabled))
 					if err != nil {
 						_ = readAndFreeBSTR(&pinPtr)
 						_ = readAndFreeBSTR(&namePtr)
 						_ = readAndFreeBSTR(&pwdPtr)
+						readErr = true
 						break
 					}
 					more := boolVal(r)
@@ -1464,12 +1505,21 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 					if pin == "" {
 						continue
 					}
+					existCard, cardErr := h.getStrCardNumberErr()
+					if cardErr != nil {
+						readErr = true
+						break
+					}
 					existingUsers[pin] = existingUserCred{
 						password: existPwd,
-						card:     h.getStrCardNumber(),
+						card:     existCard,
 					}
 				}
-				bulkLoaded = true
+				if !readErr {
+					bulkLoaded = true
+				} else {
+					existingUsers = nil
+				}
 			}
 		}
 	}
@@ -1499,7 +1549,7 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 	// Stage 1: User info + fingerprint templates (buffered with BeginBatchUpdate/BatchUpdate when supported).
 	batchMode := false
 	if total >= 3 && (syncInfo || syncFP) {
-		if r, err := invokeExact(h.disp, "BeginBatchUpdate", vI4(mn), vI4(1)); err == nil {
+		if r, err := h.invoke("BeginBatchUpdate", vI4(mn), vI4(1)); err == nil {
 			batchMode = boolVal(r)
 			_ = r.Clear()
 		}
@@ -1520,6 +1570,7 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 		if syncInfo {
 			upwd := paramStr(b, "password", "")
 			card := paramStr(b, "card", "")
+			skipInfoWrite := false
 			if (preserveCard && card == "") || (preservePwd && upwd == "") {
 				if bulkLoaded {
 					if exist, ok := existingUsers[pin]; ok {
@@ -1530,31 +1581,39 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 							upwd = exist.password
 						}
 					}
-				} else if _, existPwd, _, _, existCard, ok := h.ssrGetUserInfo(mn, pin); ok {
-					if preserveCard && card == "" {
-						card = existCard
-					}
-					if preservePwd && upwd == "" {
-						upwd = existPwd
+				} else {
+					_, existPwd, _, _, existCard, found, readErr := h.ssrGetUserInfo(mn, pin)
+					if readErr != nil {
+						o.errs = append(o.errs, "读取现有卡号/密码异常，已跳过基础信息写入以防覆盖清空: "+readErr.Error())
+						skipInfoWrite = true
+					} else if found {
+						if preserveCard && card == "" {
+							card = existCard
+						}
+						if preservePwd && upwd == "" {
+							upwd = existPwd
+						}
 					}
 				}
 			}
-			h.setStrCardNumber(card)
-			vPin, pPin := vBSTR(pin)
-			vName, pName := vBSTR(encodeZKStr(uname))
-			vPwd, pPwd := vBSTR(encodeZKStr(upwd))
-			r, err := invokeExact(h.disp, "SSR_SetUserInfo",
-				vI4(mn), vPin, vName, vPwd, vI4(int32(paramInt(b, "privilege", 0))), vBool(paramBool(b, "enabled", true)))
-			_ = ole.SysFreeString(pPin)
-			_ = ole.SysFreeString(pName)
-			_ = ole.SysFreeString(pPwd)
-			if err != nil {
-				o.errs = append(o.errs, "基础信息异常: "+err.Error())
-			} else {
-				o.infoOK = boolVal(r)
-				_ = r.Clear()
-				if !o.infoOK {
-					o.errs = append(o.errs, fmt.Sprintf("基础信息写入失败(err=%d)", h.getLastError()))
+			if !skipInfoWrite {
+				h.setStrCardNumber(card)
+				vPin, pPin := vBSTR(pin)
+				vName, pName := vBSTR(encodeZKStr(uname))
+				vPwd, pPwd := vBSTR(encodeZKStr(upwd))
+				r, err := h.invoke("SSR_SetUserInfo",
+					vI4(mn), vPin, vName, vPwd, vI4(int32(paramInt(b, "privilege", 0))), vBool(paramBool(b, "enabled", true)))
+				_ = ole.SysFreeString(pPin)
+				_ = ole.SysFreeString(pName)
+				_ = ole.SysFreeString(pPwd)
+				if err != nil {
+					o.errs = append(o.errs, "基础信息异常: "+err.Error())
+				} else {
+					o.infoOK = boolVal(r)
+					_ = r.Clear()
+					if !o.infoOK {
+						o.errs = append(o.errs, fmt.Sprintf("基础信息写入失败(err=%d)", h.getLastError()))
+					}
 				}
 			}
 		}
@@ -1575,12 +1634,12 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 					vPin, pPin := vBSTR(pin)
 					vTpl, pTpl := vBSTR(tpl)
 					okFP := false
-					if r, err := invokeExact(h.disp, "SetUserTmpExStr", vI4(mn), vPin, vI4(fid), vI4(flag), vTpl); err == nil {
+					if r, err := h.invoke("SetUserTmpExStr", vI4(mn), vPin, vI4(fid), vI4(flag), vTpl); err == nil {
 						okFP = boolVal(r)
 						_ = r.Clear()
 					}
 					if !okFP {
-						if r, err := invokeExact(h.disp, "SSR_SetUserTmpStr", vI4(mn), vPin, vI4(fid), vTpl); err == nil {
+						if r, err := h.invoke("SSR_SetUserTmpStr", vI4(mn), vPin, vI4(fid), vTpl); err == nil {
 							okFP = boolVal(r)
 							_ = r.Clear()
 						}
@@ -1599,7 +1658,7 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 
 	batchFailed := false
 	if batchMode {
-		r, err := invokeExact(h.disp, "BatchUpdate", vI4(mn))
+		r, err := h.invoke("BatchUpdate", vI4(mn))
 		batchOK := false
 		if err == nil {
 			batchOK = boolVal(r)
@@ -1607,6 +1666,9 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 		}
 		if err != nil || !batchOK {
 			batchFailed = true
+			if rCancel, cancelErr := h.invoke("CancelBatchUpdate", vI4(mn)); cancelErr == nil {
+				_ = rCancel.Clear()
+			}
 			errMsg := ""
 			if err != nil {
 				errMsg = fmt.Sprintf("批量提交失败(BatchUpdate): %v", err)
@@ -1639,7 +1701,7 @@ func (w *Worker) handleWriteUserBundle(reqID string, p map[string]any) (any, err
 					o.errs = append(o.errs, "临时写人脸失败: "+err.Error())
 				} else {
 					vPath, pPath := vBSTR(fp)
-					r, err := invokeExact(h.disp, "SendUserFacePhoto", vI4(mn), vPath)
+					r, err := h.invoke("SendUserFacePhoto", vI4(mn), vPath)
 					_ = ole.SysFreeString(pPath)
 					_ = os.Remove(fp)
 					if err != nil {
@@ -1680,12 +1742,12 @@ func (h *zkHandle) readLogsMethod(mn int32, useMask bool) ([]map[string]any, int
 		var r ole.VARIANT
 		var err error
 		if useMask {
-			r, err = invokeExact(h.disp, "SSR_GetGeneralLogDataWithMask",
+			r, err = h.invoke("SSR_GetGeneralLogDataWithMask",
 				vI4(mn), vBSTRRef(&pinPtr), vI4Ref(&vm), vI4Ref(&st),
 				vI4Ref(&yy), vI4Ref(&mm), vI4Ref(&dd), vI4Ref(&hr), vI4Ref(&mi), vI4Ref(&sec),
 				vI4Ref(&wc), vI4Ref(&mask), vBSTRRef(&tempPtr))
 		} else {
-			r, err = invokeExact(h.disp, "SSR_GetGeneralLogData",
+			r, err = h.invoke("SSR_GetGeneralLogData",
 				vI4(mn), vBSTRRef(&pinPtr), vI4Ref(&vm), vI4Ref(&st),
 				vI4Ref(&yy), vI4Ref(&mm), vI4Ref(&dd), vI4Ref(&hr), vI4Ref(&mi), vI4Ref(&sec),
 				vI4Ref(&wc))
@@ -1734,13 +1796,13 @@ func (w *Worker) handlePullLogs(p map[string]any) (any, error) {
 
 	// Read user names for direct enrichment
 	userNames := map[string]string{}
-	if r, err := invokeExact(h.disp, "ReadAllUserID", vI4(mn)); err == nil {
+	if r, err := h.invoke("ReadAllUserID", vI4(mn)); err == nil {
 		_ = r.Clear()
 		for {
 			var pinPtr, namePtr, pwdPtr *int16
 			var priv int32
 			var enabled int16
-			ur, err := invokeExact(h.disp, "SSR_GetAllUserInfo",
+			ur, err := h.invoke("SSR_GetAllUserInfo",
 				vI4(mn), vBSTRRef(&pinPtr), vBSTRRef(&namePtr), vBSTRRef(&pwdPtr), vI4Ref(&priv), vBoolRef(&enabled))
 			if err != nil {
 				_ = readAndFreeBSTR(&pinPtr)
@@ -1775,7 +1837,7 @@ func (w *Worker) handlePullLogs(p map[string]any) (any, error) {
 	readTime := func() (bool, error) {
 		vS, pS := vBSTR(startTime)
 		vE, pE := vBSTR(endTime)
-		r, err := invokeExact(h.disp, "ReadTimeGLogData", vI4(mn), vS, vE)
+		r, err := h.invoke("ReadTimeGLogData", vI4(mn), vS, vE)
 		_ = ole.SysFreeString(pS)
 		_ = ole.SysFreeString(pE)
 		if err != nil {
@@ -1854,14 +1916,14 @@ func (w *Worker) handleSyncTime(p map[string]any) (any, error) {
 
 	ok := false
 	if year >= 2020 {
-		if r, err := invokeExact(h.disp, "SetDeviceTime2",
+		if r, err := h.invoke("SetDeviceTime2",
 			vI4(mn), vI4(year), vI4(month), vI4(day), vI4(hour), vI4(minute), vI4(second)); err == nil {
 			ok = boolVal(r)
 			_ = r.Clear()
 		}
 	}
 	if !ok {
-		r, err := invokeExact(h.disp, "SetDeviceTime", vI4(mn))
+		r, err := h.invoke("SetDeviceTime", vI4(mn))
 		if err != nil {
 			return nil, fmt.Errorf("校时调用失败: %w", err)
 		}

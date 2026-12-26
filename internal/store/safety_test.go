@@ -131,3 +131,133 @@ func TestStoreImportBackupAndProfilePINValidation(t *testing.T) {
 		t.Fatalf("DeleteMasterUser should fail closed when pre-delete backup cannot be written")
 	}
 }
+
+func TestStorePruneSanitizesDeviceIDAndNoTempLeftovers(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	evilID := "../../escape"
+	rec := models.AttendanceRecord{DeviceID: evilID, PIN: "1001", Timestamp: "2020-01-01 08:00:00"}
+	if _, _, err := s.MergeAttendanceArchive([]models.AttendanceRecord{rec}); err != nil {
+		t.Fatalf("MergeAttendanceArchive: %v", err)
+	}
+	resp, err := s.PruneAttendanceArchive("2025-01-01", evilID)
+	if err != nil {
+		t.Fatalf("PruneAttendanceArchive: %v", err)
+	}
+	if resp.Removed != 1 {
+		t.Fatalf("expected Removed=1, got %d", resp.Removed)
+	}
+	if filepath.Dir(resp.BackupPath) != s.BackupsDir() {
+		t.Fatalf("backup path escaped BackupsDir: %s", resp.BackupPath)
+	}
+	if _, err := os.Stat(resp.BackupPath); err != nil {
+		t.Fatalf("expected backup file to exist: %v", err)
+	}
+
+	// Ensure no leftover .tmp-* files in dataDir, cache, or backups.
+	for _, dir := range []string{s.DataDir(), filepath.Join(s.DataDir(), "cache"), s.BackupsDir()} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				t.Fatalf("found leftover temp file %s in %s", e.Name(), dir)
+			}
+		}
+	}
+}
+
+func TestStoreMasterCorruptPreservesCopyAndFallsBackToBak(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	if err := s.SaveMasterUser(models.MasterUser{PIN: "1001", Name: "张三"}); err != nil {
+		t.Fatalf("SaveMasterUser 1: %v", err)
+	}
+	// Second write creates .bak containing 1001.
+	if err := s.SaveMasterUser(models.MasterUser{PIN: "1002", Name: "李四"}); err != nil {
+		t.Fatalf("SaveMasterUser 2: %v", err)
+	}
+
+	// Corrupt primary master_users.json.
+	if err := os.WriteFile(s.MasterUsersPath(), []byte("{corrupt master"), 0o600); err != nil {
+		t.Fatalf("corrupt master: %v", err)
+	}
+
+	users, _ := s.LoadMasterUsers()
+	if _, ok := users["1001"]; !ok {
+		t.Fatalf("expected fallback to .bak containing 1001, got %v", users)
+	}
+
+	entries, err := os.ReadDir(s.DataDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCorrupt := false
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "master_users.json.corrupt-") {
+			foundCorrupt = true
+			break
+		}
+	}
+	if !foundCorrupt {
+		t.Fatalf("expected master_users.json.corrupt-* evidence file to be preserved")
+	}
+}
+
+func TestStoreCloneSnapshotsAndMasterDeepCopy(t *testing.T) {
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+
+	if err := s.SaveSnapshot(models.DeviceUserSnapshot{
+		DeviceID:      "d1",
+		FacePhotoPINs: []string{"1001"},
+		Users: []models.DeviceUser{
+			{
+				PIN:       "1001",
+				Name:      "张三",
+				FPIndices: []int{0, 2},
+				FPDigests: []models.FingerprintDigest{{FingerID: 0, Flag: 1, Digest: "abc"}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveSnapshot: %v", err)
+	}
+
+	snaps := s.LoadSnapshots()
+	snaps["d1"].FacePhotoPINs[0] = "MUTATED"
+	snaps["d1"].Users[0].Name = "MUTATED"
+	snaps["d1"].Users[0].FPIndices[0] = 99
+	snaps["d1"].Users[0].FPDigests[0].Digest = "MUTATED"
+
+	snaps2 := s.LoadSnapshots()
+	if snaps2["d1"].FacePhotoPINs[0] != "1001" {
+		t.Fatalf("FacePhotoPINs cache mutated: %v", snaps2["d1"].FacePhotoPINs)
+	}
+	if snaps2["d1"].Users[0].Name != "张三" || snaps2["d1"].Users[0].FPIndices[0] != 0 || snaps2["d1"].Users[0].FPDigests[0].Digest != "abc" {
+		t.Fatalf("Snapshot inner slices mutated: %+v", snaps2["d1"].Users[0])
+	}
+
+	if err := s.SaveMasterUser(models.MasterUser{
+		PIN:  "1001",
+		Name: "张三",
+		Fingerprints: []models.FingerprintTemplate{
+			{FingerID: 1, Flag: 1, Template: "T1"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveMasterUser: %v", err)
+	}
+	mu, _ := s.LoadMasterUsers()
+	mu["1001"].Fingerprints[0].Template = "MUTATED"
+
+	mu2, _ := s.LoadMasterUsers()
+	if mu2["1001"].Fingerprints[0].Template != "T1" {
+		t.Fatalf("MasterUser Fingerprints cache mutated: %+v", mu2["1001"].Fingerprints)
+	}
+}

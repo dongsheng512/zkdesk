@@ -1,4 +1,4 @@
-import { useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -18,6 +18,7 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   ArchiveOverviewResponse,
@@ -118,7 +119,287 @@ function getCutoffPresetDate(preset: 'thisMonth' | '1m' | '3m' | '6m'): string {
   return formatDate(d);
 }
 
-export function LogsView({
+const VIRTUAL_ROW_HEIGHT = 38;
+const VIRTUAL_OVERSCAN = 12;
+
+interface LogsVirtualTableProps {
+  viewMode: 'summary' | 'raw';
+  filteredSummary: DailySummaryRow[];
+  filteredRaw: AttendanceRecord[];
+  showDeptColumn: boolean;
+  hasSecondaryFilter: boolean;
+  resetKey: string;
+  onSelectSummaryRow: (row: DailySummaryRow) => void;
+}
+
+const LogsVirtualTable = memo(function LogsVirtualTable({
+  viewMode,
+  filteredSummary,
+  filteredRaw,
+  showDeptColumn,
+  hasSecondaryFilter,
+  resetKey,
+  onSelectSummaryRow,
+}: LogsVirtualTableProps) {
+  const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [tableScrollTop, setTableScrollTop] = useState(0);
+  const [tableViewportHeight, setTableViewportHeight] = useState(520);
+
+  const handleTableScroll = useCallback(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      if (tableScrollRef.current) {
+        setTableScrollTop(tableScrollRef.current.scrollTop);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  const totalCount = viewMode === 'summary' ? filteredSummary.length : filteredRaw.length;
+  const isEmpty = totalCount === 0;
+
+  useEffect(() => {
+    const el = tableScrollRef.current;
+    if (!el) return;
+    const updateHeight = () => {
+      if (el.clientHeight > 0) setTableViewportHeight(el.clientHeight);
+    };
+    updateHeight();
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(updateHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [viewMode, isEmpty]);
+
+  useEffect(() => {
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0;
+    }
+    setTableScrollTop(0);
+  }, [resetKey]);
+
+  // Compute only the active viewMode's slice range
+  const sliceRange = useMemo(() => {
+    const start = Math.max(0, Math.floor(tableScrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
+    const end = Math.min(
+      totalCount,
+      Math.ceil((tableScrollTop + tableViewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN
+    );
+    return {
+      start,
+      end,
+      topPad: start * VIRTUAL_ROW_HEIGHT,
+      bottomPad: Math.max(0, (totalCount - end) * VIRTUAL_ROW_HEIGHT),
+    };
+  }, [totalCount, tableScrollTop, tableViewportHeight]);
+
+  if (viewMode === 'summary') {
+    if (filteredSummary.length === 0) {
+      return (
+        <div className="empty-state">
+          <Calendar size={30} strokeWidth={1.5} />
+          <div>
+            {hasSecondaryFilter
+              ? '当前筛选条件下没有匹配的每日汇总记录'
+              : '当前日期区间暂无每日汇总数据，可调整上方日期/考勤机或点击「拉取考勤」'}
+          </div>
+        </div>
+      );
+    }
+
+    const colSpan = showDeptColumn ? 10 : 9;
+    return (
+      <div
+        ref={tableScrollRef}
+        onScroll={handleTableScroll}
+        tabIndex={0}
+        role="region"
+        aria-label="每日首末打卡汇总表"
+        className="table-wrapper"
+      >
+        <table className="data-table logs-virtual-table" style={{ minWidth: showDeptColumn ? 1020 : 920 }}>
+          <thead>
+            <tr>
+              <th className="cell-nowrap" style={{ width: 106 }}>日期</th>
+              <th className="cell-nowrap" style={{ width: 76 }}>工号</th>
+              <th className="cell-nowrap" style={{ width: 96 }}>姓名</th>
+              {showDeptColumn && <th className="cell-nowrap" style={{ width: 100 }}>部门</th>}
+              <th className="cell-nowrap" style={{ width: 90 }}>首次打卡</th>
+              <th className="cell-nowrap" style={{ width: 90 }}>末次打卡</th>
+              <th className="cell-nowrap" style={{ width: 62 }}>次数</th>
+              <th className="cell-nowrap" style={{ width: 90 }}>跨度时长</th>
+              <th className="cell-nowrap" style={{ width: 170 }}>状态提醒</th>
+              <th>当日全部打卡点</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sliceRange.topPad > 0 && (
+              <tr className="logs-virtual-spacer" aria-hidden="true">
+                <td colSpan={colSpan} style={{ height: sliceRange.topPad }} />
+              </tr>
+            )}
+            {filteredSummary.slice(sliceRange.start, sliceRange.end).map((row) => {
+              const times = row.allTimes || [];
+              const previewTimes = times.slice(0, 3).join(' · ');
+              const extraCount = times.length > 3 ? times.length - 3 : 0;
+              const fullTimesText = times.join(' · ');
+              return (
+                <tr
+                  key={`${row.date}-${row.pin}`}
+                  tabIndex={0}
+                  className={`row-clickable ${row.abnormal ? 'row-diff' : ''}`}
+                  onClick={() => onSelectSummaryRow(row)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectSummaryRow(row);
+                    }
+                  }}
+                >
+                  <td className="mono cell-nowrap">{row.date}</td>
+                  <td className="mono cell-nowrap">{row.pin}</td>
+                  <td className="cell-nowrap" style={{ fontWeight: 550 }}>{row.name || '-'}</td>
+                  {showDeptColumn && (
+                    <td className="cell-nowrap">
+                      {row.department || <span style={{ color: 'var(--text-muted)' }}>-</span>}
+                    </td>
+                  )}
+                  <td className="mono cell-nowrap">{row.firstTime}</td>
+                  <td className="mono cell-nowrap">
+                    {row.lastTime || <span style={{ color: 'var(--danger)' }}>缺失</span>}
+                  </td>
+                  <td className="mono cell-nowrap">{row.punchCount}</td>
+                  <td className="mono cell-nowrap">{row.workDuration}</td>
+                  <td className="cell-nowrap">
+                    {row.abnormal ? (
+                      <span className="badge badge-warn">
+                        <AlertTriangle size={11} /> {row.abnormalNote}
+                      </span>
+                    ) : (
+                      <span className="status-plain ok">
+                        <span className="status-plain-dot" /> 正常
+                      </span>
+                    )}
+                  </td>
+                  <td className="cell-nowrap">
+                    <button
+                      type="button"
+                      className="punch-preview-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectSummaryRow(row);
+                      }}
+                    >
+                      <span className="punch-preview-text" aria-hidden="true">
+                        {previewTimes}
+                      </span>
+                      {extraCount > 0 && (
+                        <span className="punch-more-pill" aria-hidden="true">
+                          +{extraCount}
+                        </span>
+                      )}
+                      <span className="sr-only">
+                        查看 {row.name || row.pin} {row.date} 全部 {times.length} 次打卡：{fullTimesText}
+                      </span>
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+            {sliceRange.bottomPad > 0 && (
+              <tr className="logs-virtual-spacer" aria-hidden="true">
+                <td colSpan={colSpan} style={{ height: sliceRange.bottomPad }} />
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  if (filteredRaw.length === 0) {
+    return (
+      <div className="empty-state">
+        <Calendar size={30} strokeWidth={1.5} />
+        <div>
+          {hasSecondaryFilter
+            ? '当前筛选条件下没有匹配的打卡流水'
+            : '当前日期区间暂无考勤记录，可调整上方日期/考勤机或点击「拉取考勤」'}
+        </div>
+      </div>
+    );
+  }
+
+  const colSpan = showDeptColumn ? 7 : 6;
+  return (
+    <div
+      ref={tableScrollRef}
+      onScroll={handleTableScroll}
+      tabIndex={0}
+      role="region"
+      aria-label="考勤流水列表"
+      className="table-wrapper"
+    >
+      <table className="data-table logs-virtual-table" style={{ minWidth: showDeptColumn ? 840 : 740 }}>
+        <thead>
+          <tr>
+            <th className="cell-nowrap" style={{ width: 82 }}>工号</th>
+            <th className="cell-nowrap" style={{ width: 104 }}>姓名</th>
+            {showDeptColumn && <th className="cell-nowrap" style={{ width: 104 }}>部门</th>}
+            <th className="cell-nowrap" style={{ width: 175 }}>打卡时间</th>
+            <th>设备</th>
+            <th className="cell-nowrap" style={{ width: 96 }}>验证方式</th>
+            <th className="cell-nowrap" style={{ width: 96 }}>状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          {sliceRange.topPad > 0 && (
+            <tr className="logs-virtual-spacer" aria-hidden="true">
+              <td colSpan={colSpan} style={{ height: sliceRange.topPad }} />
+            </tr>
+          )}
+          {filteredRaw.slice(sliceRange.start, sliceRange.end).map((r, idx) => (
+            <tr key={`${r.deviceId}-${r.pin}-${r.timestamp}-${sliceRange.start + idx}`}>
+              <td className="mono cell-nowrap">{r.pin}</td>
+              <td className="cell-nowrap">{r.name || <span style={{ color: 'var(--text-muted)' }}>-</span>}</td>
+              {showDeptColumn && (
+                <td className="cell-nowrap">
+                  {r.department || <span style={{ color: 'var(--text-muted)' }}>-</span>}
+                </td>
+              )}
+              <td className="mono cell-nowrap">{r.timestamp}</td>
+              <td className="cell-nowrap" title={r.deviceName}>{r.deviceName}</td>
+              <td className="cell-nowrap" style={{ color: 'var(--text-secondary)' }}>
+                {r.verifyLabel}
+              </td>
+              <td className="cell-nowrap">{r.inOutLabel}</td>
+            </tr>
+          ))}
+          {sliceRange.bottomPad > 0 && (
+            <tr className="logs-virtual-spacer" aria-hidden="true">
+              <td colSpan={colSpan} style={{ height: sliceRange.bottomPad }} />
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
+export const LogsView = memo(function LogsView({
   devices,
   statuses,
   logsData,
@@ -164,33 +445,6 @@ export function LogsView({
   const [filterVerify, setFilterVerify] = useState('');
   const [onlyAbnormal, setOnlyAbnormal] = useState(false);
 
-  const VIRTUAL_ROW_HEIGHT = 38;
-  const VIRTUAL_OVERSCAN = 12;
-  const tableScrollRef = useRef<HTMLDivElement | null>(null);
-  const scrollRafRef = useRef<number | null>(null);
-  const [tableScrollTop, setTableScrollTop] = useState(0);
-  const [tableViewportHeight, setTableViewportHeight] = useState(520);
-
-  const handleTableScroll = useCallback(() => {
-    const el = tableScrollRef.current;
-    if (!el) return;
-    if (scrollRafRef.current !== null) return;
-    scrollRafRef.current = window.requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      if (tableScrollRef.current) {
-        setTableScrollTop(tableScrollRef.current.scrollTop);
-      }
-    });
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (scrollRafRef.current !== null) {
-        window.cancelAnimationFrame(scrollRafRef.current);
-      }
-    };
-  }, []);
-
   const changeViewMode = (next: 'summary' | 'raw') => {
     setViewMode(next);
     try {
@@ -221,42 +475,57 @@ export function LogsView({
     [connectedSet, memoryVersion, pullModal !== null]
   );
 
-  const loadArchiveOverview = useCallback(async () => {
+  const loadArchiveOverview = useCallback(async (silent = false) => {
     setLoadingOverview(true);
     try {
       const ov = await ZK.GetAttendanceArchiveOverview();
       setArchiveOverview(ov);
     } catch (err: any) {
-      onNotify('error', `读取本地累计库概览失败：${err?.message || err}`);
+      if (!silent) {
+        onNotify('error', `读取本地累计库概览失败：${err?.message || err}`);
+      }
     } finally {
       setLoadingOverview(false);
     }
   }, [onNotify]);
+
+  // Preload archive overview silently so .ABT imported devices appear in the top device filter
+  useEffect(() => {
+    void loadArchiveOverview(true);
+  }, [loadArchiveOverview]);
+
+  const externalArchiveDevices = useMemo(
+    () => (archiveOverview?.devices || []).filter((st) => !st.configured && st.count > 0),
+    [archiveOverview]
+  );
 
   const openArchiveOverview = () => {
     setArchiveModalOpen(true);
     void loadArchiveOverview();
   };
 
-  // Live preview of how many local records would be removed before confirming prune
+  // Live preview of how many local records would be removed (debounced 200ms)
   useEffect(() => {
     if (!pruneModal || pruneModal.beforeDate.length !== 10) {
       setPrunePreview(null);
       return;
     }
     let cancelled = false;
-    ZK.PreviewPruneAttendanceArchive({
-      beforeDate: pruneModal.beforeDate,
-      deviceId: pruneModal.deviceId,
-    })
-      .then((res) => {
-        if (!cancelled) setPrunePreview(res);
+    const timer = window.setTimeout(() => {
+      ZK.PreviewPruneAttendanceArchive({
+        beforeDate: pruneModal.beforeDate,
+        deviceId: pruneModal.deviceId,
       })
-      .catch(() => {
-        if (!cancelled) setPrunePreview(null);
-      });
+        .then((res) => {
+          if (!cancelled) setPrunePreview(res);
+        })
+        .catch(() => {
+          if (!cancelled) setPrunePreview(null);
+        });
+    }, 200);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [pruneModal]);
 
@@ -386,6 +655,7 @@ export function LogsView({
       onAuditChanged();
       // Re-query current local view so newly pulled records seamlessly merge with all other devices' local archive!
       await runLocalArchiveQuery(startDate, endDate, filterDeviceId);
+      void loadArchiveOverview(true);
 
       const errDevs = (res.summaries || []).filter((s) => s.error);
       if (errDevs.length > 0) {
@@ -429,6 +699,7 @@ export function LogsView({
       }
       onLogsChange(res);
       onAuditChanged();
+      void loadArchiveOverview(true);
       onNotify(
         'success',
         `已导入 ${res.total} 条打卡记录（新增入库 ${res.addedNew} 条，本地累计库共 ${res.archiveTotal} 条）`
@@ -440,85 +711,62 @@ export function LogsView({
     }
   };
 
+  // ==================== Pre-built Search & Date|PIN Indices ====================
+  const indexedLogs = useMemo(() => {
+    const records = logsData.records || [];
+    const summary = logsData.dailySummary || [];
+
+    const recordsByDatePin = new Map<string, AttendanceRecord[]>();
+    const rawItems = records.map((r) => {
+      const day = (r.timestamp || '').slice(0, 10);
+      const key = `${day}|${r.pin}`;
+      let list = recordsByDatePin.get(key);
+      if (!list) {
+        list = [];
+        recordsByDatePin.set(key, list);
+      }
+      list.push(r);
+      return {
+        record: r,
+        searchText: `${r.pin} ${r.name || ''} ${r.department || ''} ${r.timestamp || ''} ${r.deviceName || ''}`.toLowerCase(),
+      };
+    });
+
+    const summaryItems = summary.map((row) => ({
+      row,
+      key: `${row.date}|${row.pin}`,
+      searchText: `${row.pin} ${row.name || ''} ${row.department || ''} ${row.date || ''}`.toLowerCase(),
+    }));
+
+    return { rawItems, summaryItems, recordsByDatePin };
+  }, [logsData.records, logsData.dailySummary]);
+
   // ==================== Secondary Filtering & WYSIWYG Query Export ====================
   const filteredRaw = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
-    return (logsData.records || []).filter((r) => {
-      if (filterDept && r.department !== filterDept) return false;
-      if (filterVerify && r.verifyLabel !== filterVerify) return false;
-      if (q) {
-        const hitPin = r.pin.toLowerCase().includes(q);
-        const hitName = (r.name || '').toLowerCase().includes(q);
-        const hitDept = (r.department || '').toLowerCase().includes(q);
-        const hitTime = r.timestamp.toLowerCase().includes(q);
-        const hitDev = (r.deviceName || '').toLowerCase().includes(q);
-        if (!hitPin && !hitName && !hitDept && !hitTime && !hitDev) return false;
-      }
-      return true;
-    });
-  }, [logsData.records, deferredQuery, filterDept, filterVerify]);
+    return indexedLogs.rawItems
+      .filter(({ record: r, searchText }) => {
+        if (filterDept && r.department !== filterDept) return false;
+        if (filterVerify && r.verifyLabel !== filterVerify) return false;
+        if (q && !searchText.includes(q)) return false;
+        return true;
+      })
+      .map((entry) => entry.record);
+  }, [indexedLogs.rawItems, deferredQuery, filterDept, filterVerify]);
 
   const filteredSummary = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
-    return (logsData.dailySummary || []).filter((row) => {
-      if (onlyAbnormal && !row.abnormal) return false;
-      if (filterDept && row.department !== filterDept) return false;
-      if (q) {
-        const hit =
-          row.pin.toLowerCase().includes(q) ||
-          (row.name || '').toLowerCase().includes(q) ||
-          (row.department || '').toLowerCase().includes(q) ||
-          row.date.includes(q);
-        if (!hit) return false;
-      }
-      return true;
-    });
-  }, [logsData.dailySummary, deferredQuery, filterDept, onlyAbnormal]);
+    return indexedLogs.summaryItems
+      .filter(({ row, searchText }) => {
+        if (onlyAbnormal && !row.abnormal) return false;
+        if (filterDept && row.department !== filterDept) return false;
+        if (q && !searchText.includes(q)) return false;
+        return true;
+      })
+      .map((entry) => entry.row);
+  }, [indexedLogs.summaryItems, deferredQuery, filterDept, onlyAbnormal]);
 
-  useEffect(() => {
-    const el = tableScrollRef.current;
-    if (!el) return;
-    const updateHeight = () => {
-      if (el.clientHeight > 0) setTableViewportHeight(el.clientHeight);
-    };
-    updateHeight();
-    if (typeof ResizeObserver === 'function') {
-      const ro = new ResizeObserver(updateHeight);
-      ro.observe(el);
-      return () => ro.disconnect();
-    }
-  }, [viewMode, filteredSummary.length === 0, filteredRaw.length === 0]);
-
-  useEffect(() => {
-    if (tableScrollRef.current) {
-      tableScrollRef.current.scrollTop = 0;
-    }
-    setTableScrollTop(0);
-  }, [viewMode, startDate, endDate, filterDeviceId, deferredQuery, filterDept, filterVerify, onlyAbnormal]);
-
-  const summarySliceRange = useMemo(() => {
-    const total = filteredSummary.length;
-    const start = Math.max(0, Math.floor(tableScrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
-    const end = Math.min(total, Math.ceil((tableScrollTop + tableViewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
-    return {
-      start,
-      end,
-      topPad: start * VIRTUAL_ROW_HEIGHT,
-      bottomPad: Math.max(0, (total - end) * VIRTUAL_ROW_HEIGHT),
-    };
-  }, [filteredSummary.length, tableScrollTop, tableViewportHeight]);
-
-  const rawSliceRange = useMemo(() => {
-    const total = filteredRaw.length;
-    const start = Math.max(0, Math.floor(tableScrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
-    const end = Math.min(total, Math.ceil((tableScrollTop + tableViewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
-    return {
-      start,
-      end,
-      topPad: start * VIRTUAL_ROW_HEIGHT,
-      bottomPad: Math.max(0, (total - end) * VIRTUAL_ROW_HEIGHT),
-    };
-  }, [filteredRaw.length, tableScrollTop, tableViewportHeight]);
+  const tableResetKey = `${viewMode}|${startDate}|${endDate}|${filterDeviceId}|${deferredQuery}|${filterDept}|${filterVerify}|${onlyAbnormal}`;
 
   const abnormalCount = useMemo(
     () => (logsData.dailySummary || []).filter((r) => r.abnormal).length,
@@ -529,12 +777,16 @@ export function LogsView({
     if (viewMode === 'raw') {
       return filteredRaw;
     }
-    const allowedKeys = new Set(filteredSummary.map((row) => `${row.date}|${row.pin}`));
-    if (allowedKeys.size === 0) return [];
-    return (logsData.records || []).filter((r) =>
-      allowedKeys.has(`${(r.timestamp || '').slice(0, 10)}|${r.pin}`)
-    );
-  }, [viewMode, filteredRaw, filteredSummary, logsData.records]);
+    if (filteredSummary.length === 0) return [];
+    const result: AttendanceRecord[] = [];
+    for (const row of filteredSummary) {
+      const bucket = indexedLogs.recordsByDatePin.get(`${row.date}|${row.pin}`);
+      if (bucket) {
+        for (const rec of bucket) result.push(rec);
+      }
+    }
+    return result;
+  }, [viewMode, filteredRaw, filteredSummary, indexedLogs.recordsByDatePin]);
 
   const queriedSummaryCount = useMemo(() => {
     if (viewMode === 'summary') return filteredSummary.length;
@@ -565,10 +817,15 @@ export function LogsView({
 
     if (filterDeviceId) {
       const dev = enabledDevices.find((d) => d.id === filterDeviceId);
+      const extDev = !dev ? externalArchiveDevices.find((d) => d.deviceId === filterDeviceId) : undefined;
       if (dev) {
         const sName = shortDeviceName(dev.name);
         prefixParts.push(sName);
         scopeParts.push(sName);
+      } else if (extDev) {
+        const sName = shortDeviceName(extDev.deviceName || extDev.deviceId);
+        prefixParts.push(sName);
+        scopeParts.push(`外部导入:${sName}`);
       }
     }
 
@@ -607,7 +864,11 @@ export function LogsView({
       fullRange?: boolean;
     }
   ) => {
-    (exportPopoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null)?.hidePopover?.();
+    try {
+      (exportPopoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null)?.hidePopover?.();
+    } catch {
+      // ignore if popover not open or unsupported
+    }
 
     const targetRecords = options?.records ?? (options?.fullRange ? logsData.records || [] : queriedRecords);
     const targetSummary =
@@ -649,10 +910,9 @@ export function LogsView({
 
   const detailRecords = useMemo(() => {
     if (!detailRow) return [];
-    return (logsData.records || [])
-      .filter((r) => r.pin === detailRow.pin && (r.timestamp || '').slice(0, 10) === detailRow.date)
-      .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
-  }, [detailRow, logsData.records]);
+    const list = indexedLogs.recordsByDatePin.get(`${detailRow.date}|${detailRow.pin}`) || [];
+    return [...list].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  }, [detailRow, indexedLogs.recordsByDatePin]);
 
   const invalidDateRange = Boolean(startDate && endDate && startDate > endDate);
   const pullModalPreset = pullModal ? matchPreset(pullModal.startDate, pullModal.endDate) : null;
@@ -674,6 +934,7 @@ export function LogsView({
             <button
               type="button"
               className={viewMode === 'summary' ? 'active' : ''}
+              aria-pressed={viewMode === 'summary'}
               onClick={() => changeViewMode('summary')}
             >
               每日汇总
@@ -682,6 +943,7 @@ export function LogsView({
             <button
               type="button"
               className={viewMode === 'raw' ? 'active' : ''}
+              aria-pressed={viewMode === 'raw'}
               onClick={() => changeViewMode('raw')}
             >
               原始流水
@@ -861,13 +1123,25 @@ export function LogsView({
               value={filterDeviceId}
               onChange={(e) => setFilterDeviceId(e.target.value)}
             >
-              <option value="">全部考勤机 ({enabledDevices.length} 台)</option>
+              <option value="">
+                全部考勤机 ({enabledDevices.length} 台{externalArchiveDevices.length > 0 ? ` + ${externalArchiveDevices.length} 导入` : ''})
+              </option>
               {enabledDevices.map((d) => (
                 <option key={d.id} value={d.id}>
                   {statuses[d.id]?.connected ? '● ' : '○ '}
                   {shortDeviceName(d.name)}
                 </option>
               ))}
+              {externalArchiveDevices.length > 0 && (
+                <optgroup label="外部导入 (.ABT)">
+                  {externalArchiveDevices.map((st) => (
+                    <option key={st.deviceId} value={st.deviceId}>
+                      [导入] {shortDeviceName(st.deviceName || st.deviceId)}
+                      {st.sensorId ? ` (#${st.sensorId})` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
 
             {querying && (
@@ -911,6 +1185,17 @@ export function LogsView({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
               />
+              {query && (
+                <button
+                  type="button"
+                  className="search-clear-btn"
+                  aria-label="清空搜索"
+                  title="清空搜索"
+                  onClick={() => setQuery('')}
+                >
+                  <X size={12} />
+                </button>
+              )}
             </div>
 
             {deptOptions.length > 0 && (
@@ -1030,180 +1315,17 @@ export function LogsView({
         )}
       </div>
 
-      {/* 数据表格区域 */}
+      {/* 数据表格区域（独立 Memo 虚拟表格，滚动帧不影响外层树） */}
       <div className="table-card">
-        {viewMode === 'summary' ? (
-          filteredSummary.length === 0 ? (
-            <div className="empty-state">
-              <Calendar size={30} strokeWidth={1.5} />
-              <div>
-                {hasSecondaryFilter
-                  ? '当前筛选条件下没有匹配的每日汇总记录'
-                  : '当前日期区间暂无每日汇总数据，可调整上方日期/考勤机或点击「拉取考勤」'}
-              </div>
-            </div>
-          ) : (
-            <div
-              ref={tableScrollRef}
-              onScroll={handleTableScroll}
-              tabIndex={0}
-              role="region"
-              aria-label="每日首末打卡汇总表"
-              className="table-wrapper"
-            >
-              <table className="data-table logs-virtual-table">
-                <thead>
-                  <tr>
-                    <th className="cell-nowrap" style={{ width: 106, minWidth: 102 }}>日期</th>
-                    <th className="cell-nowrap" style={{ width: 76 }}>工号</th>
-                    <th className="cell-nowrap" style={{ width: 96 }}>姓名</th>
-                    {showDeptColumn && <th className="cell-nowrap" style={{ width: 100 }}>部门</th>}
-                    <th className="cell-nowrap" style={{ width: 92 }}>首次打卡</th>
-                    <th className="cell-nowrap" style={{ width: 92 }}>末次打卡</th>
-                    <th className="cell-nowrap" style={{ width: 64 }}>次数</th>
-                    <th className="cell-nowrap" style={{ width: 92 }}>跨度时长</th>
-                    <th className="cell-nowrap" style={{ width: 175 }}>状态提醒</th>
-                    <th>当日全部打卡点</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {summarySliceRange.topPad > 0 && (
-                    <tr className="logs-virtual-spacer" aria-hidden="true">
-                      <td colSpan={showDeptColumn ? 10 : 9} style={{ height: summarySliceRange.topPad }} />
-                    </tr>
-                  )}
-                  {filteredSummary.slice(summarySliceRange.start, summarySliceRange.end).map((row) => {
-                    const times = row.allTimes || [];
-                    const previewTimes = times.slice(0, 3).join(' · ');
-                    const extraCount = times.length > 3 ? times.length - 3 : 0;
-                    const fullTimesText = times.join(' · ');
-                    return (
-                      <tr
-                        key={`${row.date}-${row.pin}`}
-                        className={`row-clickable ${row.abnormal ? 'row-diff' : ''}`}
-                        onClick={() => setDetailRow(row)}
-                      >
-                        <td className="mono cell-nowrap">{row.date}</td>
-                        <td className="mono cell-nowrap">{row.pin}</td>
-                        <td className="cell-nowrap" style={{ fontWeight: 550 }}>{row.name || '-'}</td>
-                        {showDeptColumn && (
-                          <td className="cell-nowrap">
-                            {row.department || <span style={{ color: 'var(--text-muted)' }}>-</span>}
-                          </td>
-                        )}
-                        <td className="mono cell-nowrap">{row.firstTime}</td>
-                        <td className="mono cell-nowrap">
-                          {row.lastTime || <span style={{ color: 'var(--danger)' }}>缺失</span>}
-                        </td>
-                        <td className="mono cell-nowrap">{row.punchCount}</td>
-                        <td className="mono cell-nowrap">{row.workDuration}</td>
-                        <td className="cell-nowrap">
-                          {row.abnormal ? (
-                            <span className="badge badge-warn">
-                              <AlertTriangle size={11} /> {row.abnormalNote}
-                            </span>
-                          ) : (
-                            <span className="status-plain ok">
-                              <span className="status-plain-dot" /> 正常
-                            </span>
-                          )}
-                        </td>
-                        <td className="cell-nowrap">
-                          <button
-                            type="button"
-                            className="punch-preview-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setDetailRow(row);
-                            }}
-                          >
-                            <span className="punch-preview-text" aria-hidden="true">
-                              {previewTimes}
-                            </span>
-                            {extraCount > 0 && (
-                              <span className="punch-more-pill" aria-hidden="true">
-                                +{extraCount}
-                              </span>
-                            )}
-                            <span className="sr-only">
-                              查看 {row.name || row.pin} {row.date} 全部 {times.length} 次打卡：{fullTimesText}
-                            </span>
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {summarySliceRange.bottomPad > 0 && (
-                    <tr className="logs-virtual-spacer" aria-hidden="true">
-                      <td colSpan={showDeptColumn ? 10 : 9} style={{ height: summarySliceRange.bottomPad }} />
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )
-        ) : filteredRaw.length === 0 ? (
-          <div className="empty-state">
-            <Calendar size={30} strokeWidth={1.5} />
-            <div>
-              {hasSecondaryFilter
-                ? '当前筛选条件下没有匹配的打卡流水'
-                : '当前日期区间暂无考勤记录，可调整上方日期/考勤机或点击「拉取考勤」'}
-            </div>
-          </div>
-        ) : (
-          <div
-            ref={tableScrollRef}
-            onScroll={handleTableScroll}
-            tabIndex={0}
-            role="region"
-            aria-label="考勤流水列表"
-            className="table-wrapper"
-          >
-            <table className="data-table logs-virtual-table">
-              <thead>
-                <tr>
-                  <th className="cell-nowrap" style={{ width: 82 }}>工号</th>
-                  <th className="cell-nowrap" style={{ width: 104 }}>姓名</th>
-                  {showDeptColumn && <th className="cell-nowrap" style={{ width: 104 }}>部门</th>}
-                  <th className="cell-nowrap" style={{ width: 175 }}>打卡时间</th>
-                  <th>设备</th>
-                  <th className="cell-nowrap" style={{ width: 96 }}>验证方式</th>
-                  <th className="cell-nowrap" style={{ width: 96 }}>状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rawSliceRange.topPad > 0 && (
-                  <tr className="logs-virtual-spacer" aria-hidden="true">
-                    <td colSpan={showDeptColumn ? 7 : 6} style={{ height: rawSliceRange.topPad }} />
-                  </tr>
-                )}
-                {filteredRaw.slice(rawSliceRange.start, rawSliceRange.end).map((r, idx) => (
-                  <tr key={`${r.deviceId}-${r.pin}-${r.timestamp}-${rawSliceRange.start + idx}`}>
-                    <td className="mono cell-nowrap">{r.pin}</td>
-                    <td className="cell-nowrap">{r.name || <span style={{ color: 'var(--text-muted)' }}>-</span>}</td>
-                    {showDeptColumn && (
-                      <td className="cell-nowrap">
-                        {r.department || <span style={{ color: 'var(--text-muted)' }}>-</span>}
-                      </td>
-                    )}
-                    <td className="mono cell-nowrap">{r.timestamp}</td>
-                    <td className="cell-nowrap">{r.deviceName}</td>
-                    <td className="cell-nowrap" style={{ color: 'var(--text-secondary)' }}>
-                      {r.verifyLabel}
-                    </td>
-                    <td className="cell-nowrap">{r.inOutLabel}</td>
-                  </tr>
-                ))}
-                {rawSliceRange.bottomPad > 0 && (
-                  <tr className="logs-virtual-spacer" aria-hidden="true">
-                    <td colSpan={showDeptColumn ? 7 : 6} style={{ height: rawSliceRange.bottomPad }} />
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
+        <LogsVirtualTable
+          viewMode={viewMode}
+          filteredSummary={filteredSummary}
+          filteredRaw={filteredRaw}
+          showDeptColumn={showDeptColumn}
+          hasSecondaryFilter={hasSecondaryFilter}
+          resetKey={tableResetKey}
+          onSelectSummaryRow={setDetailRow}
+        />
       </div>
 
       {/* 从考勤机增量拉取确认弹窗（默认预选已连接的考勤机） */}
@@ -1391,7 +1513,7 @@ export function LogsView({
                             : '尚未拉取'}
                         </td>
                         <td className="cell-nowrap">
-                          {st.configured && st.count > 0 ? (
+                          {st.count > 0 ? (
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
@@ -1665,4 +1787,4 @@ export function LogsView({
       </ModalDialog>
     </>
   );
-}
+});

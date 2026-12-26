@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   ChevronDown,
   ClipboardList,
@@ -14,6 +15,7 @@ import {
   Sun,
   Unplug,
   Users,
+  X,
 } from 'lucide-react';
 import appIconUrl from './assets/zkdesk-icon.png';
 import { Events } from '@wailsio/runtime';
@@ -35,6 +37,9 @@ import { LogsView } from './views/LogsView';
 import { AuditView } from './views/AuditView';
 import { ToastHost, ToastMessage } from './components/ToastHost';
 import { ProgressModal } from './components/ProgressModal';
+
+const MemoUsersView = memo(UsersView);
+const MemoFacesView = memo(FacesView);
 
 const INLINE_SINGLE_DEVICE_TASKS = new Set(['connect', 'probe', 'sync_time']);
 const THEME_STORAGE_KEY = 'zkdesk:theme';
@@ -114,12 +119,23 @@ export default function App() {
   const [logsDeviceNav, setLogsDeviceNav] = useState<{ deviceId: string; seq: number } | null>(null);
   const [usersDrawerDirty, setUsersDrawerDirty] = useState(false);
   const [pendingNavTab, setPendingNavTab] = useState<TabKey | null>(null);
+  const [connectionsResetBanner, setConnectionsResetBanner] = useState(false);
+  const [dismissedRuntimeErr, setDismissedRuntimeErr] = useState<string | null>(null);
   const galleryStaleRef = useRef(false);
   const logsStaleRef = useRef(false);
 
   const notify = useCallback((type: 'info' | 'success' | 'error', text: string) => {
     const id = ++toastSeqRef.current;
-    setToasts((prev) => [{ id, type, text }, ...prev].slice(0, 4));
+    setToasts((prev) => {
+      const next = [{ id, type, text }, ...prev];
+      if (next.length <= 4) return next;
+      // Preserve active error toasts so routine info/success notices don't evict them
+      const errors = next.filter((t) => t.type === 'error');
+      const others = next.filter((t) => t.type !== 'error');
+      const keepErrors = errors.slice(0, 4);
+      const keepOthers = others.slice(0, Math.max(0, 4 - keepErrors.length));
+      return [...keepErrors, ...keepOthers].sort((a, b) => b.id - a.id);
+    });
   }, []);
 
   const dismissToast = useCallback((id: number) => {
@@ -130,6 +146,7 @@ export default function App() {
     try {
       const h = await ZK.CheckRuntime();
       setRuntime(h);
+      if (h?.ready) setDismissedRuntimeErr(null);
     } catch (err: any) {
       setRuntime({
         ready: false,
@@ -166,18 +183,24 @@ export default function App() {
 
     (async () => {
       try {
-        const [devs, cachedSt, cachedMatrix, cachedLogs, cachedAudit] = await Promise.all([
+        const [devs, cachedSt, cachedMatrix, archiveOv, cachedAudit] = await Promise.all([
           ZK.GetDevices(),
           ZK.GetCachedStatuses(),
           ZK.GetUserMatrix(),
-          ZK.GetLastLogs(),
+          ZK.GetAttendanceArchiveOverview().catch(() => null),
           ZK.GetOperationLogs(),
         ]);
         if (!mounted) return;
         setDevices(devs || []);
         setStatuses(cachedSt || {});
         setMatrix(cachedMatrix || emptyMatrix);
-        setLogsData(cachedLogs || emptyLogs);
+        if (archiveOv) {
+          setLogsData((prev) => ({
+            ...prev,
+            archiveTotal: archiveOv.totalRecords || 0,
+            pulledAt: archiveOv.updatedAt || prev.pulledAt,
+          }));
+        }
         setAuditLogs(cachedAudit || []);
 
         const scheduleGallery = () => {
@@ -225,6 +248,7 @@ export default function App() {
           return next;
         });
       }
+      setConnectionsResetBanner(true);
       notify('error', 'SDK 后台进程已重置，考勤机连接已断开，请重新连接');
     });
 
@@ -247,10 +271,7 @@ export default function App() {
       galleryStaleRef.current = false;
       void reloadGallery();
     } else if (next === 'logs') {
-      if (logsStaleRef.current) {
-        logsStaleRef.current = false;
-        ZK.GetLastLogs().then((l) => l && setLogsData(l)).catch(() => {});
-      }
+      logsStaleRef.current = false;
     } else if (next === 'audit') {
       reloadAudit();
     }
@@ -393,11 +414,42 @@ export default function App() {
     },
   };
 
+  const handleMatrixChange = useCallback((m: UserMatrixResponse) => {
+    setMatrix(m);
+    galleryStaleRef.current = true;
+    logsStaleRef.current = true;
+  }, []);
+
+  const handleOpenDeviceUsers = useCallback(
+    (deviceId: string) => {
+      setUsersDeviceNav({ deviceId, seq: Date.now() });
+      switchTab('users');
+    },
+    [switchTab]
+  );
+
+  const handleOpenDeviceLogs = useCallback(
+    (deviceId: string) => {
+      setLogsDeviceNav({ deviceId, seq: Date.now() });
+      switchTab('logs');
+    },
+    [switchTab]
+  );
+
   const enabledDevices = useMemo(() => devices.filter((d) => d.enabled), [devices]);
   const connectedCount = useMemo(
     () => enabledDevices.filter((d) => statuses[d.id]?.connected).length,
     [enabledDevices, statuses]
   );
+
+  useEffect(() => {
+    if (connectedCount > 0 && connectionsResetBanner) {
+      setConnectionsResetBanner(false);
+    }
+  }, [connectedCount, connectionsResetBanner]);
+
+  const runtimeErrKey = runtime && !runtime.ready ? runtime.error || 'not-ready' : null;
+  const showRuntimeBanner = Boolean(runtimeErrKey && dismissedRuntimeErr !== runtimeErrKey);
 
   useEffect(() => {
     const el = helpPopoverRef.current;
@@ -522,18 +574,20 @@ export default function App() {
           <button
             type="button"
             className={`nav-btn ${tab === 'devices' ? 'active' : ''}`}
+            aria-current={tab === 'devices' ? 'page' : undefined}
             onClick={() => switchTab('devices')}
           >
             <MonitorSmartphone size={16} />
             设备总览
-            <span className="nav-badge" title="当前已连接设备数 / 启用设备总数">
-              {connectedCount}/{devices.filter((d) => d.enabled).length}
+            <span className="nav-count" title="当前已连接设备数 / 启用设备总数">
+              {connectedCount}/{enabledDevices.length}
             </span>
           </button>
 
           <button
             type="button"
             className={`nav-btn ${tab === 'users' ? 'active' : ''}`}
+            aria-current={tab === 'users' ? 'page' : undefined}
             onClick={() => switchTab('users')}
           >
             <Users size={16} />
@@ -543,28 +597,30 @@ export default function App() {
                 {matrix.diffUsers} 差异
               </span>
             ) : (
-              <span className="nav-badge">{matrix.masterCount || matrix.totalUsers || 0}</span>
+              <span className="nav-count">{matrix.masterCount || matrix.totalUsers || 0}</span>
             )}
           </button>
 
           <button
             type="button"
             className={`nav-btn ${tab === 'faces' ? 'active' : ''}`}
+            aria-current={tab === 'faces' ? 'page' : undefined}
             onClick={() => switchTab('faces')}
           >
             <Camera size={16} />
             人脸照片
-            <span className="nav-badge">{gallery.length}</span>
+            <span className="nav-count">{gallery.length}</span>
           </button>
 
           <button
             type="button"
             className={`nav-btn ${tab === 'logs' ? 'active' : ''}`}
+            aria-current={tab === 'logs' ? 'page' : undefined}
             onClick={() => switchTab('logs')}
           >
             <Clock size={16} />
-            考勤拉取
-            <span className="nav-badge" title="本地累计考勤库条数">
+            考勤数据
+            <span className="nav-count" title="本地累计考勤库条数">
               {logsData.archiveTotal || logsData.total || 0}
             </span>
           </button>
@@ -572,16 +628,25 @@ export default function App() {
           <button
             type="button"
             className={`nav-btn ${tab === 'audit' ? 'active' : ''}`}
+            aria-current={tab === 'audit' ? 'page' : undefined}
             onClick={() => switchTab('audit')}
           >
             <ClipboardList size={16} />
             操作记录
-            <span className="nav-badge">{auditLogs.length}</span>
+            <span className="nav-count">{auditLogs.length}</span>
           </button>
         </nav>
 
         <div className="sidebar-footer">
-          <div className="runtime-pill" title={runtime?.error || runtime?.winePath || '正在检测 64 位 SDK 引擎'}>
+          <div
+            className="runtime-pill"
+            title={
+              runtime?.error ||
+              (runtime?.ready
+                ? `SDK 就绪 (${runtime.wineVersion || 'Wine'})${runtime.winePath ? ` · ${runtime.winePath}` : ''}`
+                : '正在检测 64 位 SDK 引擎')
+            }
+          >
             <span
               className={`status-dot ${
                 runtime === null ? 'idle' : runtime.ready ? 'ok' : 'err'
@@ -589,10 +654,10 @@ export default function App() {
             />
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {runtime === null
-                ? '正在预热 SDK 引擎...'
+                ? '正在预热引擎...'
                 : runtime.ready
-                ? `SDK 就绪 (${runtime.wineVersion || 'Wine'})`
-                : 'SDK 未就绪'}
+                ? '引擎就绪'
+                : '引擎未就绪'}
             </span>
           </div>
           <button
@@ -628,7 +693,12 @@ export default function App() {
               {...({ popover: 'auto' } as Record<string, string>)}
               className="topbar-help-popover"
             >
-              {tabMeta[tab].sub}
+              <div>{tabMeta[tab].sub}</div>
+              <div className="topbar-help-shortcuts">
+                <span><kbd>⌘</kbd>1–5 切换页面</span>
+                <span><kbd>⌘</kbd>F 搜索</span>
+                <span><kbd>Esc</kbd> 关闭</span>
+              </div>
             </div>
           </div>
 
@@ -763,6 +833,53 @@ export default function App() {
           </div>
         </header>
 
+        {(showRuntimeBanner || connectionsResetBanner) && (
+          <div className="global-alert-stack" role="status" aria-live="polite">
+            {showRuntimeBanner && runtime && (
+              <div className="notice-bar error global-alert-bar">
+                <span className="global-alert-text">
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <span>64 位 SDK 引擎尚未就绪：{runtime.error || '请检查运行环境配置'}</span>
+                </span>
+                <span className="global-alert-actions">
+                  <button type="button" className="btn btn-sm" onClick={refreshRuntime}>
+                    重试检查
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    aria-label="关闭 SDK 未就绪提示"
+                    onClick={() => setDismissedRuntimeErr(runtimeErrKey)}
+                  >
+                    <X size={13} />
+                  </button>
+                </span>
+              </div>
+            )}
+            {connectionsResetBanner && (
+              <div className="notice-bar error global-alert-bar">
+                <span className="global-alert-text">
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <span>SDK 后台进程已重置，所有考勤机连接已断开，请重新连接后继续硬件操作</span>
+                </span>
+                <span className="global-alert-actions">
+                  <button type="button" className="btn btn-sm" onClick={openDevicePopover}>
+                    <Plug size={12} /> 去连接
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    aria-label="关闭断连提示"
+                    onClick={() => setConnectionsResetBanner(false)}
+                  >
+                    <X size={13} />
+                  </button>
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
         <div className="content-body scroll-area">
           {tab === 'devices' && (
             <DevicesView
@@ -776,21 +893,15 @@ export default function App() {
               onStatusesChange={setStatuses}
               onRefreshRuntime={refreshRuntime}
               onAuditChanged={reloadAudit}
-              onOpenDeviceUsers={(deviceId) => {
-                setUsersDeviceNav({ deviceId, seq: Date.now() });
-                switchTab('users');
-              }}
-              onOpenDeviceLogs={(deviceId) => {
-                setLogsDeviceNav({ deviceId, seq: Date.now() });
-                switchTab('logs');
-              }}
+              onOpenDeviceUsers={handleOpenDeviceUsers}
+              onOpenDeviceLogs={handleOpenDeviceLogs}
               onNotify={notify}
               setBusy={setBusy}
             />
           )}
 
           {tab === 'users' && (
-            <UsersView
+            <MemoUsersView
               devices={devices}
               statuses={statuses}
               matrix={matrix}
@@ -802,11 +913,7 @@ export default function App() {
               onDrawerDirtyChange={setUsersDrawerDirty}
               onConfirmAppTabLeave={handleConfirmAppTabLeave}
               onCancelAppTabLeave={handleCancelAppTabLeave}
-              onMatrixChange={(m) => {
-                setMatrix(m);
-                galleryStaleRef.current = true;
-                logsStaleRef.current = true;
-              }}
+              onMatrixChange={handleMatrixChange}
               onAuditChanged={reloadAudit}
               onOpenDevicePopover={openDevicePopover}
               onNotify={notify}
@@ -815,7 +922,7 @@ export default function App() {
           )}
 
           {tab === 'faces' && (
-            <FacesView
+            <MemoFacesView
               devices={devices}
               statuses={statuses}
               gallery={gallery}

@@ -266,7 +266,7 @@ func (s *ZKService) DeleteUsers(req models.DeleteUsersRequest) ([]models.ActionD
 			results = append(results, models.ActionDeviceResult{
 				DeviceID:   dev.ID,
 				DeviceName: dev.Name,
-				OK:         okCount > 0 && len(errs) == 0,
+				OK:         false,
 				Message:    fmt.Sprintf("成功 %d / %d", okCount, len(req.PINs)),
 				Error:      strings.Join(errs, "; "),
 			})
@@ -644,6 +644,23 @@ func (s *ZKService) ExecuteSmartSync(plan models.SmartSyncPlan) (models.SmartSyn
 		Results:      make([]models.SyncUsersResponse, 0, len(order)),
 	}
 
+	var execErr error
+	defer func() {
+		detail := ""
+		if execErr != nil {
+			detail = fmt.Sprintf("已完成 %d/%d 组，中止原因: %s", len(out.Results), out.GroupCount, execErr.Error())
+		}
+		s.recordAudit(
+			"smart_sync",
+			"一键智能补齐",
+			fmt.Sprintf("%d 人 (%d 组任务)", out.TotalPlanned, out.GroupCount),
+			fmt.Sprintf("策略=%s，结果=%v", plan.Mode, out.AllSuccess),
+			out.AllSuccess,
+			detail,
+			strings.Join(out.BackupPaths, "; "),
+		)
+	}()
+
 	for _, k := range order {
 		g := groups[k]
 		res, err := s.SyncUsersBetweenDevices(models.SyncUsersRequest{
@@ -654,12 +671,13 @@ func (s *ZKService) ExecuteSmartSync(plan models.SmartSyncPlan) (models.SmartSyn
 			SyncFP:          plan.SyncFP,
 			SyncFace:        plan.SyncFace,
 		})
-		if err != nil {
-			out.AllSuccess = false
-			return out, err
-		}
 		if res.BackupPath != "" {
 			out.BackupPaths = append(out.BackupPaths, res.BackupPath)
+		}
+		if err != nil {
+			out.AllSuccess = false
+			execErr = err
+			return out, err
 		}
 		for _, r := range res.Results {
 			if !r.Success {
@@ -669,14 +687,5 @@ func (s *ZKService) ExecuteSmartSync(plan models.SmartSyncPlan) (models.SmartSyn
 		out.Results = append(out.Results, res)
 	}
 
-	s.recordAudit(
-		"smart_sync",
-		"一键智能补齐",
-		fmt.Sprintf("%d 人 (%d 组任务)", out.TotalPlanned, out.GroupCount),
-		fmt.Sprintf("策略=%s，结果=%v", plan.Mode, out.AllSuccess),
-		out.AllSuccess,
-		"",
-		strings.Join(out.BackupPaths, "; "),
-	)
 	return out, nil
 }

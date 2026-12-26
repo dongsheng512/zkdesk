@@ -330,6 +330,7 @@ func (s *ZKService) BatchUploadFaceFolder(items []models.BatchFaceCandidate, tar
 	}
 	totalSteps := len(items) * len(devs)
 	step := 0
+	var failDetails []string
 
 	for _, it := range items {
 		itemRes := models.BatchFaceUploadItem{
@@ -340,14 +341,17 @@ func (s *ZKService) BatchUploadFaceFolder(items []models.BatchFaceCandidate, tar
 		if err != nil {
 			itemRes.FailCnt = len(devs)
 			itemRes.Errors = []string{"图片处理失败: " + err.Error()}
+			failDetails = append(failDetails, fmt.Sprintf("%s(%s): %s", it.PIN, it.FileName, strings.Join(itemRes.Errors, "; ")))
 			resp.Items = append(resp.Items, itemRes)
 			step += len(devs)
 			continue
 		}
+		// Persist the normalized JPEG locally once per employee instead of duplicating per device.
 		cachedPath, err := s.store.SaveFaceJPEG("custom", it.PIN, normalized)
 		if err != nil {
 			itemRes.FailCnt = len(devs)
 			itemRes.Errors = []string{"缓存照片失败: " + err.Error()}
+			failDetails = append(failDetails, fmt.Sprintf("%s(%s): %s", it.PIN, it.FileName, strings.Join(itemRes.Errors, "; ")))
 			resp.Items = append(resp.Items, itemRes)
 			step += len(devs)
 			continue
@@ -367,22 +371,31 @@ func (s *ZKService) BatchUploadFaceFolder(items []models.BatchFaceCandidate, tar
 				itemRes.Errors = append(itemRes.Errors, fmt.Sprintf("%s: %v", dev.Name, err))
 			} else {
 				itemRes.SuccessCnt++
-				_, _ = s.store.SaveFaceJPEG(dev.ID, it.PIN, normalized)
 			}
 		}
 		if itemRes.FailCnt == 0 && itemRes.SuccessCnt == len(devs) {
 			resp.SuccessAll++
+		} else if len(itemRes.Errors) > 0 {
+			failDetails = append(failDetails, fmt.Sprintf("%s(%s): %s", it.PIN, it.FileName, strings.Join(itemRes.Errors, "; ")))
 		}
 		resp.Items = append(resp.Items, itemRes)
 	}
 
+	auditDetail := ""
+	if len(failDetails) > 0 {
+		if len(failDetails) > 20 {
+			auditDetail = strings.Join(failDetails[:20], "；") + fmt.Sprintf("；…等共 %d 张存在失败", len(failDetails))
+		} else {
+			auditDetail = strings.Join(failDetails, "；")
+		}
+	}
 	s.recordAudit(
 		"batch_upload_faces",
 		"批量上传人脸",
 		fmt.Sprintf("%d 张照片 → %d 台设备", len(items), len(devs)),
 		fmt.Sprintf("全部成功 %d / %d 张", resp.SuccessAll, resp.TotalFiles),
 		resp.SuccessAll == resp.TotalFiles,
-		"",
+		auditDetail,
 		"",
 	)
 	s.emitProgress("face_batch", fmt.Sprintf("批量上传完成（%d/%d 张全部成功）", resp.SuccessAll, resp.TotalFiles), totalSteps, totalSteps, true)
@@ -391,6 +404,10 @@ func (s *ZKService) BatchUploadFaceFolder(items []models.BatchFaceCandidate, tar
 
 // ExportFacePhotoToDisk copies a cached face JPEG to a user-chosen path via native Save dialog.
 func (s *ZKService) ExportFacePhotoToDisk(pin string) (string, error) {
+	pin = strings.TrimSpace(pin)
+	if err := store.ValidatePIN(pin); err != nil {
+		return "", err
+	}
 	if s.app == nil {
 		return "", errors.New("应用上下文未就绪")
 	}
@@ -418,8 +435,8 @@ func (s *ZKService) ExportFacePhotoToDisk(pin string) (string, error) {
 // UploadFacePhoto normalizes a local JPG/PNG (or cached face) and uploads it to selected devices.
 func (s *ZKService) UploadFacePhoto(pin, sourcePath string, targetDeviceIDs []string) ([]models.ActionDeviceResult, error) {
 	pin = strings.TrimSpace(pin)
-	if pin == "" {
-		return nil, errors.New("工号不能为空")
+	if err := store.ValidatePIN(pin); err != nil {
+		return nil, err
 	}
 	if len(targetDeviceIDs) == 0 {
 		return nil, errors.New("请至少选择一台目标考勤机")

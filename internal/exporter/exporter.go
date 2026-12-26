@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -94,11 +95,30 @@ func BuildDailySummary(records []models.AttendanceRecord) []models.DailySummaryR
 		b.items = append(b.items, punchEntry{timestamp: r.Timestamp, deviceName: r.DeviceName})
 	}
 
-	out := make([]models.DailySummaryRow, len(bucketList))
 	pinNums := make([]int, len(bucketList))
 	pinIsNum := make([]bool, len(bucketList))
-
+	order := make([]int, len(bucketList))
 	for idx, b := range bucketList {
+		order[idx] = idx
+		if pn, err := strconv.Atoi(b.pin); err == nil {
+			pinNums[idx] = pn
+			pinIsNum[idx] = true
+		}
+	}
+	sort.Slice(order, func(i, j int) bool {
+		oi, oj := order[i], order[j]
+		if bucketList[oi].date != bucketList[oj].date {
+			return bucketList[oi].date > bucketList[oj].date
+		}
+		if pinIsNum[oi] && pinIsNum[oj] {
+			return pinNums[oi] < pinNums[oj]
+		}
+		return bucketList[oi].pin < bucketList[oj].pin
+	})
+
+	out := make([]models.DailySummaryRow, len(bucketList))
+	for idx, oi := range order {
+		b := bucketList[oi]
 		n := len(b.items)
 		if n == 2 {
 			if b.items[0].timestamp > b.items[1].timestamp {
@@ -154,10 +174,6 @@ func BuildDailySummary(records []models.AttendanceRecord) []models.DailySummaryR
 			lastDev = last.deviceName
 		}
 
-		if pn, err := strconv.Atoi(b.pin); err == nil {
-			pinNums[idx] = pn
-			pinIsNum[idx] = true
-		}
 		out[idx] = models.DailySummaryRow{
 			Date:         b.date,
 			PIN:          b.pin,
@@ -174,20 +190,6 @@ func BuildDailySummary(records []models.AttendanceRecord) []models.DailySummaryR
 			AllTimes:     allTimes,
 		}
 	}
-
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Date != out[j].Date {
-			return out[i].Date > out[j].Date
-		}
-		ni, ei := strconv.Atoi(out[i].PIN)
-		nj, ej := strconv.Atoi(out[j].PIN)
-		if ei == nil && ej == nil {
-			return ni < nj
-		}
-		return out[i].PIN < out[j].PIN
-	})
-	_ = pinNums
-	_ = pinIsNum
 	return out
 }
 
@@ -221,89 +223,107 @@ func ExportXLSX(path string, records []models.AttendanceRecord) error {
 		Alignment: &excelize.Alignment{Vertical: "center"},
 	})
 
-	// Sheet 1: Daily summary
+	// Sheet 1: Daily summary (stream writer for low memory footprint)
 	const summarySheet = "每日首末打卡"
 	if idx, err := f.GetSheetIndex("Sheet1"); err == nil && idx >= 0 {
 		_ = f.SetSheetName("Sheet1", summarySheet)
 	}
+	// Set freeze panes BEFORE NewStreamWriter so excelize does not unmarshal the flushed XML sheet back into memory.
+	_ = f.SetPanes(summarySheet, &excelize.Panes{
+		Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft",
+	})
+	sw1, err := f.NewStreamWriter(summarySheet)
+	if err != nil {
+		return err
+	}
+	summaryColWidths := []float64{13, 10, 13, 15, 12, 12, 10, 12, 22, 22, 22, 30}
+	for i, w := range summaryColWidths {
+		if err := sw1.SetColWidth(i+1, i+1, w); err != nil {
+			return err
+		}
+	}
 	summaryHeaders := []string{"日期", "工号", "姓名", "部门", "首次打卡", "末次打卡", "打卡次数", "跨度时长", "状态提醒", "首次设备", "末次设备", "当日全部打卡"}
-	_ = f.SetSheetRow(summarySheet, "A1", &summaryHeaders)
-	_ = f.SetCellStyle(summarySheet, "A1", "L1", headerStyle)
-	_ = f.SetRowHeight(summarySheet, 1, 24)
+	headerBuf1 := make([]any, len(summaryHeaders))
+	for i, h := range summaryHeaders {
+		headerBuf1[i] = excelize.Cell{StyleID: headerStyle, Value: h}
+	}
+	if err := sw1.SetRow("A1", headerBuf1, excelize.RowOpts{Height: 24}); err != nil {
+		return err
+	}
 
 	daily := BuildDailySummary(records)
 	rowBuf1 := make([]any, 12)
 	for i, d := range daily {
-		row := i + 2
 		note := "正常"
+		st := cellStyle
 		if d.Abnormal {
 			note = d.AbnormalNote
+			st = warnStyle
 		}
-		rowBuf1[0] = d.Date
-		rowBuf1[1] = d.PIN
-		rowBuf1[2] = d.Name
-		rowBuf1[3] = d.Department
-		rowBuf1[4] = d.FirstTime
-		rowBuf1[5] = d.LastTime
-		rowBuf1[6] = d.PunchCount
-		rowBuf1[7] = d.WorkDuration
-		rowBuf1[8] = note
-		rowBuf1[9] = d.FirstDevice
-		rowBuf1[10] = d.LastDevice
-		rowBuf1[11] = strings.Join(d.AllTimes, " / ")
-		_ = f.SetSheetRow(summarySheet, "A"+strconv.Itoa(row), &rowBuf1)
-	}
-	if len(daily) > 0 {
-		lastRowStr := strconv.Itoa(len(daily) + 1)
-		_ = f.SetCellStyle(summarySheet, "A2", "L"+lastRowStr, cellStyle)
-		for i, d := range daily {
-			if d.Abnormal {
-				rStr := strconv.Itoa(i + 2)
-				_ = f.SetCellStyle(summarySheet, "A"+rStr, "L"+rStr, warnStyle)
-			}
+		rowBuf1[0] = excelize.Cell{StyleID: st, Value: d.Date}
+		rowBuf1[1] = excelize.Cell{StyleID: st, Value: d.PIN}
+		rowBuf1[2] = excelize.Cell{StyleID: st, Value: d.Name}
+		rowBuf1[3] = excelize.Cell{StyleID: st, Value: d.Department}
+		rowBuf1[4] = excelize.Cell{StyleID: st, Value: d.FirstTime}
+		rowBuf1[5] = excelize.Cell{StyleID: st, Value: d.LastTime}
+		rowBuf1[6] = excelize.Cell{StyleID: st, Value: d.PunchCount}
+		rowBuf1[7] = excelize.Cell{StyleID: st, Value: d.WorkDuration}
+		rowBuf1[8] = excelize.Cell{StyleID: st, Value: note}
+		rowBuf1[9] = excelize.Cell{StyleID: st, Value: d.FirstDevice}
+		rowBuf1[10] = excelize.Cell{StyleID: st, Value: d.LastDevice}
+		rowBuf1[11] = excelize.Cell{StyleID: st, Value: strings.Join(d.AllTimes, " / ")}
+		if err := sw1.SetRow("A"+strconv.Itoa(i+2), rowBuf1); err != nil {
+			return err
 		}
 	}
-	for col, w := range map[string]float64{
-		"A": 13, "B": 10, "C": 13, "D": 15, "E": 12, "F": 12,
-		"G": 10, "H": 12, "I": 22, "J": 22, "K": 22, "L": 30,
-	} {
-		_ = f.SetColWidth(summarySheet, col, col, w)
+	if err := sw1.Flush(); err != nil {
+		return err
 	}
-	_ = f.SetPanes(summarySheet, &excelize.Panes{
-		Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft",
-	})
 
-	// Sheet 2: Raw attendance logs
+	// Sheet 2: Raw attendance logs (stream writer)
 	const rawSheet = "原始打卡流水"
-	_, _ = f.NewSheet(rawSheet)
-	headers := []string{"工号", "姓名", "部门", "打卡时间", "设备名称", "设备编号", "验证方式", "考勤状态"}
-	_ = f.SetSheetRow(rawSheet, "A1", &headers)
-	_ = f.SetCellStyle(rawSheet, "A1", "H1", headerStyle)
-	_ = f.SetRowHeight(rawSheet, 1, 24)
-
-	rowBuf2 := make([]any, 8)
-	for i, r := range records {
-		rowBuf2[0] = r.PIN
-		rowBuf2[1] = r.Name
-		rowBuf2[2] = r.Department
-		rowBuf2[3] = r.Timestamp
-		rowBuf2[4] = r.DeviceName
-		rowBuf2[5] = r.SensorID
-		rowBuf2[6] = r.VerifyLabel
-		rowBuf2[7] = r.InOutLabel
-		_ = f.SetSheetRow(rawSheet, "A"+strconv.Itoa(i+2), &rowBuf2)
-	}
-	if len(records) > 0 {
-		_ = f.SetCellStyle(rawSheet, "A2", "H"+strconv.Itoa(len(records)+1), cellStyle)
-	}
-	for col, w := range map[string]float64{
-		"A": 12, "B": 14, "C": 15, "D": 22, "E": 24, "F": 10, "G": 12, "H": 12,
-	} {
-		_ = f.SetColWidth(rawSheet, col, col, w)
+	if _, err := f.NewSheet(rawSheet); err != nil {
+		return err
 	}
 	_ = f.SetPanes(rawSheet, &excelize.Panes{
 		Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft",
 	})
+	sw2, err := f.NewStreamWriter(rawSheet)
+	if err != nil {
+		return err
+	}
+	rawColWidths := []float64{12, 14, 15, 22, 24, 10, 12, 12}
+	for i, w := range rawColWidths {
+		if err := sw2.SetColWidth(i+1, i+1, w); err != nil {
+			return err
+		}
+	}
+	headers := []string{"工号", "姓名", "部门", "打卡时间", "设备名称", "设备编号", "验证方式", "考勤状态"}
+	headerBuf2 := make([]any, len(headers))
+	for i, h := range headers {
+		headerBuf2[i] = excelize.Cell{StyleID: headerStyle, Value: h}
+	}
+	if err := sw2.SetRow("A1", headerBuf2, excelize.RowOpts{Height: 24}); err != nil {
+		return err
+	}
+
+	rowBuf2 := make([]any, 8)
+	for i, r := range records {
+		rowBuf2[0] = excelize.Cell{StyleID: cellStyle, Value: r.PIN}
+		rowBuf2[1] = excelize.Cell{StyleID: cellStyle, Value: r.Name}
+		rowBuf2[2] = excelize.Cell{StyleID: cellStyle, Value: r.Department}
+		rowBuf2[3] = excelize.Cell{StyleID: cellStyle, Value: r.Timestamp}
+		rowBuf2[4] = excelize.Cell{StyleID: cellStyle, Value: r.DeviceName}
+		rowBuf2[5] = excelize.Cell{StyleID: cellStyle, Value: r.SensorID}
+		rowBuf2[6] = excelize.Cell{StyleID: cellStyle, Value: r.VerifyLabel}
+		rowBuf2[7] = excelize.Cell{StyleID: cellStyle, Value: r.InOutLabel}
+		if err := sw2.SetRow("A"+strconv.Itoa(i+2), rowBuf2); err != nil {
+			return err
+		}
+	}
+	if err := sw2.Flush(); err != nil {
+		return err
+	}
 
 	return f.SaveAs(path)
 }
@@ -374,6 +394,24 @@ func NormalizeFaceJPEG(inputPath string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+
+	const (
+		maxSrcEdge   = 8192
+		maxSrcPixels = 40 * 1000 * 1000
+	)
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil, fmt.Errorf("无法解析图片（请使用 JPG 或 PNG 格式）: %w", err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("图片尺寸异常: %dx%d", cfg.Width, cfg.Height)
+	}
+	if cfg.Width > maxSrcEdge || cfg.Height > maxSrcEdge || int64(cfg.Width)*int64(cfg.Height) > maxSrcPixels {
+		return nil, fmt.Errorf("图片分辨率过大（%dx%d），请先缩小后再上传（上限 %dpx / 40MP）", cfg.Width, cfg.Height, maxSrcEdge)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
 
 	src, _, err := image.Decode(f)
 	if err != nil {
@@ -562,13 +600,28 @@ func ExportMasterUsersXLSX(path string, users []models.MasterUser, hasFace map[s
 		Alignment: &excelize.Alignment{Vertical: "center"},
 	})
 
-	headers := []string{"工号", "姓名", "部门", "在职状态", "设备权限", "允许验证", "卡号", "密码状态", "主库人脸", "主库指纹数", "指纹槽位", "备注", "最后更新时间"}
-	for col, h := range headers {
-		c, _ := excelize.CoordinatesToCellName(col+1, 1)
-		_ = f.SetCellValue(sheet, c, h)
-		_ = f.SetCellStyle(sheet, c, c, headerStyle)
+	_ = f.SetPanes(sheet, &excelize.Panes{
+		Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft",
+	})
+	sw, err := f.NewStreamWriter(sheet)
+	if err != nil {
+		return err
 	}
-	_ = f.SetRowHeight(sheet, 1, 24)
+	colWidths := []float64{10, 14, 16, 10, 12, 10, 15, 10, 10, 12, 14, 22, 20}
+	for i, w := range colWidths {
+		if err := sw.SetColWidth(i+1, i+1, w); err != nil {
+			return err
+		}
+	}
+
+	headers := []string{"工号", "姓名", "部门", "在职状态", "设备权限", "允许验证", "卡号", "密码状态", "主库人脸", "主库指纹数", "指纹槽位", "备注", "最后更新时间"}
+	headerBuf := make([]any, len(headers))
+	for i, h := range headers {
+		headerBuf[i] = excelize.Cell{StyleID: headerStyle, Value: h}
+	}
+	if err := sw.SetRow("A1", headerBuf, excelize.RowOpts{Height: 24}); err != nil {
+		return err
+	}
 
 	sorted := append([]models.MasterUser(nil), users...)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -580,11 +633,13 @@ func ExportMasterUsersXLSX(path string, users []models.MasterUser, hasFace map[s
 		return sorted[i].PIN < sorted[j].PIN
 	})
 
+	rowBuf := make([]any, len(headers))
 	for i, u := range sorted {
-		row := i + 2
 		statusLabel := "在职"
+		st := cellStyle
 		if u.WorkStatus == "resigned" {
 			statusLabel = "离职"
+			st = resignedStyle
 		}
 		privLabel := "普通员工"
 		switch u.Privilege {
@@ -609,32 +664,26 @@ func ExportMasterUsersXLSX(path string, users []models.MasterUser, hasFace map[s
 		for _, fp := range u.Fingerprints {
 			fpSlots = append(fpSlots, strconv.Itoa(fp.FingerID))
 		}
-		vals := []any{
-			u.PIN, u.Name, u.Department, statusLabel, privLabel, enabledLabel,
-			u.Card, pwdLabel, faceLabel, len(u.Fingerprints), strings.Join(fpSlots, ","),
-			u.Note, u.UpdatedAt,
-		}
-		for col, v := range vals {
-			c, _ := excelize.CoordinatesToCellName(col+1, row)
-			_ = f.SetCellValue(sheet, c, v)
-		}
-		startCell, _ := excelize.CoordinatesToCellName(1, row)
-		endCell, _ := excelize.CoordinatesToCellName(len(headers), row)
-		if u.WorkStatus == "resigned" {
-			_ = f.SetCellStyle(sheet, startCell, endCell, resignedStyle)
-		} else {
-			_ = f.SetCellStyle(sheet, startCell, endCell, cellStyle)
+		rowBuf[0] = excelize.Cell{StyleID: st, Value: u.PIN}
+		rowBuf[1] = excelize.Cell{StyleID: st, Value: u.Name}
+		rowBuf[2] = excelize.Cell{StyleID: st, Value: u.Department}
+		rowBuf[3] = excelize.Cell{StyleID: st, Value: statusLabel}
+		rowBuf[4] = excelize.Cell{StyleID: st, Value: privLabel}
+		rowBuf[5] = excelize.Cell{StyleID: st, Value: enabledLabel}
+		rowBuf[6] = excelize.Cell{StyleID: st, Value: u.Card}
+		rowBuf[7] = excelize.Cell{StyleID: st, Value: pwdLabel}
+		rowBuf[8] = excelize.Cell{StyleID: st, Value: faceLabel}
+		rowBuf[9] = excelize.Cell{StyleID: st, Value: len(u.Fingerprints)}
+		rowBuf[10] = excelize.Cell{StyleID: st, Value: strings.Join(fpSlots, ",")}
+		rowBuf[11] = excelize.Cell{StyleID: st, Value: u.Note}
+		rowBuf[12] = excelize.Cell{StyleID: st, Value: u.UpdatedAt}
+		if err := sw.SetRow("A"+strconv.Itoa(i+2), rowBuf); err != nil {
+			return err
 		}
 	}
-	for col, w := range map[string]float64{
-		"A": 10, "B": 14, "C": 16, "D": 10, "E": 12, "F": 10,
-		"G": 15, "H": 10, "I": 10, "J": 12, "K": 14, "L": 22, "M": 20,
-	} {
-		_ = f.SetColWidth(sheet, col, col, w)
+	if err := sw.Flush(); err != nil {
+		return err
 	}
-	_ = f.SetPanes(sheet, &excelize.Panes{
-		Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft",
-	})
 
 	return f.SaveAs(path)
 }

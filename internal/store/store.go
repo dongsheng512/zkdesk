@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -201,28 +202,50 @@ func defaultDevices() []models.DeviceConfig {
 	return []models.DeviceConfig{}
 }
 
-func writeBytesAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	_ = f.Chmod(0o600)
+	defer d.Close()
+	return d.Sync()
+}
+
+func writeBytesAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		cleanup()
+		return err
+	}
+	_ = syncDir(dir)
+	return nil
 }
 
 func writeJSONAtomic(path string, v any) error {
@@ -244,7 +267,7 @@ func writeJSONCompactAtomic(path string, v any) error {
 // writeJSONDurable keeps a rolling .bak copy of the previous valid file before fsync + atomic rename.
 func writeJSONDurable(path string, v any) error {
 	if prev, err := os.ReadFile(path); err == nil && len(prev) > 2 && json.Valid(prev) {
-		_ = os.WriteFile(path+".bak", prev, 0o600)
+		_ = writeBytesAtomic(path+".bak", prev)
 	}
 	return writeJSONAtomic(path, v)
 }
@@ -252,7 +275,7 @@ func writeJSONDurable(path string, v any) error {
 // writeJSONCompactDurable keeps a rolling .bak copy of the previous valid file before compact atomic rename.
 func writeJSONCompactDurable(path string, v any) error {
 	if prev, err := os.ReadFile(path); err == nil && len(prev) > 2 && json.Valid(prev) {
-		_ = os.WriteFile(path+".bak", prev, 0o600)
+		_ = writeBytesAtomic(path+".bak", prev)
 	}
 	return writeJSONCompactAtomic(path, v)
 }
@@ -412,9 +435,35 @@ func (s *Store) ResetAllConnectedStatuses() (map[string]models.DeviceStatus, err
 	return cloneStatusesMap(m), nil
 }
 
+func cloneDeviceUser(u models.DeviceUser) models.DeviceUser {
+	if u.FPIndices != nil {
+		fpIdx := make([]int, len(u.FPIndices))
+		copy(fpIdx, u.FPIndices)
+		u.FPIndices = fpIdx
+	}
+	if u.FPDigests != nil {
+		digs := make([]models.FingerprintDigest, len(u.FPDigests))
+		copy(digs, u.FPDigests)
+		u.FPDigests = digs
+	}
+	return u
+}
+
 func cloneSnapshotsMap(src map[string]models.DeviceUserSnapshot) map[string]models.DeviceUserSnapshot {
 	out := make(map[string]models.DeviceUserSnapshot, len(src))
 	for k, v := range src {
+		if v.Users != nil {
+			users := make([]models.DeviceUser, len(v.Users))
+			for i, u := range v.Users {
+				users[i] = cloneDeviceUser(u)
+			}
+			v.Users = users
+		}
+		if v.FacePhotoPINs != nil {
+			pins := make([]string, len(v.FacePhotoPINs))
+			copy(pins, v.FacePhotoPINs)
+			v.FacePhotoPINs = pins
+		}
 		out[k] = v
 	}
 	return out
@@ -1178,9 +1227,9 @@ func (s *Store) PruneAttendanceArchive(beforeDate, deviceID string) (models.Prun
 	}
 
 	// Mandatory safety backup of pruned records before modifying archive
-	label := fmt.Sprintf("prune_archive_before_%s", beforeDate)
+	label := fmt.Sprintf("prune_archive_before_%s", sanitizeBackupLabel(beforeDate))
 	if deviceID != "" {
-		label += "_" + deviceID
+		label += "_" + sanitizeBackupLabel(deviceID)
 	}
 	bakDest := filepath.Join(s.BackupsDir(), fmt.Sprintf("%s_%s.json", time.Now().Format("20060102_150405"), label))
 	if err := writeJSONAtomic(bakDest, map[string]any{
@@ -1477,6 +1526,11 @@ type masterUsersFile struct {
 func cloneMasterUsersMap(src map[string]models.MasterUser) map[string]models.MasterUser {
 	out := make(map[string]models.MasterUser, len(src))
 	for k, v := range src {
+		if v.Fingerprints != nil {
+			fps := make([]models.FingerprintTemplate, len(v.Fingerprints))
+			copy(fps, v.Fingerprints)
+			v.Fingerprints = fps
+		}
 		out[k] = v
 	}
 	return out
@@ -1508,7 +1562,8 @@ func (s *Store) loadMasterUsersLocked() (masterUsersFile, bool) {
 		}, true
 	}
 	var f masterUsersFile
-	if err := readJSON(path, &f); err == nil && f.Users != nil {
+	readErr := readJSON(path, &f)
+	if readErr == nil && f.Users != nil {
 		if ok {
 			s.masterCache = masterUsersFile{
 				Version:   f.Version,
@@ -1520,10 +1575,25 @@ func (s *Store) loadMasterUsersLocked() (masterUsersFile, bool) {
 		}
 		return f, true
 	}
+	primaryExists := ok || (readErr != nil && !os.IsNotExist(readErr))
+	if primaryExists && readErr == nil && f.Users == nil {
+		readErr = fmt.Errorf("missing users field")
+	}
 	// Automatic fallback to rolling .bak if primary file is missing or corrupted
-	if err := readJSON(path+".bak", &f); err == nil && f.Users != nil {
+	var bak masterUsersFile
+	if bakErr := readJSON(path+".bak", &bak); bakErr == nil && bak.Users != nil {
+		if primaryExists {
+			corruptPath := fmt.Sprintf("%s.corrupt-%s", path, time.Now().Format("20060102_150405"))
+			if renErr := os.Rename(path, corruptPath); renErr != nil {
+				log.Printf("WARN: 本地人员主库 %s 损坏（%v），保留损坏副本失败（%v），已从 .bak 回退加载", path, readErr, renErr)
+			} else {
+				log.Printf("WARN: 本地人员主库 %s 损坏（%v），已保留损坏现场至 %s 并从 .bak 回退加载", path, readErr, corruptPath)
+			}
+		}
 		s.masterLoaded = false
-		return f, true
+		return bak, true
+	} else if primaryExists {
+		log.Printf("WARN: 本地人员主库 %s 损坏且无可用备份（primary=%v, bak=%v）", path, readErr, bakErr)
 	}
 	return masterUsersFile{
 		Version: 1,

@@ -282,3 +282,23 @@ func TestManagerShutdownCompletesQuickly(t *testing.T) {
 		t.Fatalf("expected 0 OnReset notifications on clean Shutdown, got %d", got)
 	}
 }
+
+func TestManagerProgressPanicRecovered(t *testing.T) {
+	m := newTestManager(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var out struct {
+		Value string `json:"value"`
+	}
+	err := m.CallWithProgress(ctx, "echo", map[string]any{"value": "ok"}, &out, func(cur, total int, msg string) {
+		panic("ui callback boom")
+	})
+	if err != nil {
+		t.Fatalf("expected panic in onProgress to be recovered, got err: %v", err)
+	}
+	if out.Value != "ok" {
+		t.Fatalf("unexpected value: %q", out.Value)
+	}
+}
